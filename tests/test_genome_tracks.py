@@ -11,6 +11,10 @@ from thebigbam.plotting.services.genome_tracks import (
 class FakeGenomeRepository:
     query_count = 2
 
+    def feature_clipboard(self, annotation_ids):
+        assert annotation_ids == [7]
+        return [(7, "second", 5, 13, 1, "ATGAAATTT", "MKF", None, None)]
+
     def annotations(self, contig_ids, offsets, start, end, feature_types, plot_isoforms):
         assert contig_ids == [10, 20]
         assert offsets == {10: 0, 20: 100}
@@ -48,6 +52,9 @@ def test_service_uses_canonical_mag_offsets_and_batches_qualifiers():
     assert data.features[0].start == 105
     assert data.features[0].qualifiers["score"] == 5
     assert data.features[0].color == "#abcdef"
+    assert data.features[0].positions == "second:5-13 (+)"
+    assert data.features[0].nucleotide_sequence == "ATGAAATTT"
+    assert data.features[0].protein_sequence == "MKF"
 
 
 def test_nucleotide_and_translation_coordinates_span_mag_members():

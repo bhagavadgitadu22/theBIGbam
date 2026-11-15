@@ -76,6 +76,24 @@ class GenomeTrackRepository:
         ).fetchone()
         return str(row[0]) if row and row[0] else ""
 
+    def feature_clipboard(self, annotation_ids):
+        """Fetch complete feature sequences without sending whole contigs to Python."""
+        if not annotation_ids:
+            return []
+        marks = ",".join("?" for _ in annotation_ids)
+        return self._execute(
+            'SELECT ca.Annotation_id, c.Contig_name, ca.Start, ca."End", ca.Strand, '
+            "ca.Nucleotide_sequence, ca.Protein_sequence, ca.Segments, "
+            "CASE WHEN nullif(ca.Nucleotide_sequence, '') IS NULL THEN "
+            "CASE WHEN len(ca.Segments)>0 THEN "
+            "list_transform(ca.Segments, s -> substr(cs.Sequence, s.start, s.end-s.start+1)) "
+            'ELSE [substr(cs.Sequence, ca.Start, ca."End"-ca.Start+1)] END END '
+            "FROM Contig_annotation ca JOIN Contig c USING (Contig_id) "
+            "LEFT JOIN Contig_sequence cs USING (Contig_id) "
+            f"WHERE ca.Annotation_id IN ({marks})",
+            list(annotation_ids),
+        ).fetchall()
+
     def circular_sample(self, sample_name):
         return sample_name in self.circular_samples((sample_name,))
 

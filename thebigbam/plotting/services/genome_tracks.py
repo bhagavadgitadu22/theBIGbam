@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from Bio.Seq import Seq
+
 from ..repositories.genome_tracks import GenomeTrackRepository
 from ..shared.color_gradients import gradient_color, numeric_color_range
 
@@ -24,6 +26,9 @@ class AnnotationFeatureData:
     qualifiers: Mapping[str, Any] = field(default_factory=dict)
     color: str | None = None
     tooltip_key: str | None = None
+    positions: str = ""
+    nucleotide_sequence: str | None = None
+    protein_sequence: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,25 @@ def _normalize_segments(segments, start, end, offset=0):
         return ((int(start) + offset, int(end) + offset),)
     normalized = sorted((int(item["start"]) + offset, int(item["end"]) + offset) for item in segments)
     return tuple(normalized)
+
+
+def _feature_clipboard(rows):
+    result = {}
+    for aid, name, start, end, strand, nucleotide, protein, segments, slices in rows:
+        # Stored CDS sequences are already spliced and oriented by the importer.
+        # Other features can be extracted from the reference, in segment order.
+        if not nucleotide and slices:
+            bounds = [(s["start"], s["end"]) for s in segments] if segments else [(start, end)]
+            if len(bounds) == len(slices) and all(
+                lo >= 1 and hi >= lo and part and len(part) == hi - lo + 1 for (lo, hi), part in zip(bounds, slices)
+            ):
+                nucleotide = "".join(slices)
+                if strand == -1:
+                    nucleotide = str(Seq(nucleotide).reverse_complement())
+        direction = "+" if strand == 1 else "-" if strand == -1 else "?"
+        positions = f"{name}:{start}-{end} ({direction})"
+        result[int(aid)] = (positions, nucleotide or None, protein or None)
+    return result
 
 
 def _matches(value, rule):
@@ -123,6 +147,7 @@ class GenomeTrackService:
         offsets = {int(member[0]): int(member[3]) for member in members}
         rows = self.repository.annotations(contig_ids, offsets, start, end, feature_types, plot_isoforms)
         annotation_ids = [int(row[0]) for row in rows]
+        clipboard = _feature_clipboard(self.repository.feature_clipboard(annotation_ids))
         rule_keys = [rule.get("qualifier_key") for rule in color_rules if rule.get("qualifier_key")]
         wanted_keys = tuple(dict.fromkeys([key for key in [label_key, *rule_keys] if key]))
         extra = self.repository.qualifiers(annotation_ids, wanted_keys)
@@ -178,6 +203,7 @@ class GenomeTrackService:
                     qualifiers,
                     color,
                     label_key,
+                    *clipboard.get(int(aid), ("", None, None)),
                 )
             )
         result = GeneMapData(subject_name, subject_length, tuple(features))

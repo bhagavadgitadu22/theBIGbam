@@ -8,6 +8,7 @@ from bokeh.models import (
     ColumnDataSource,
     HoverTool,
     NumeralTickFormatter,
+    Patches,
     Range1d,
     SaveTool,
     TapTool,
@@ -17,6 +18,7 @@ from bokeh.plotting import figure
 from dna_features_viewer import BiopythonTranslator
 
 from ..services.genome_tracks import GeneMapData, NucleotideSequenceData, TranslationData
+from .feature_menu import attach_feature_menu
 
 
 class _Translator(BiopythonTranslator):
@@ -43,6 +45,7 @@ def _finish_track(plot):
 class GeneMapRenderer:
     def render(self, data: GeneMapData, height, x_range, figure_width=30):
         features = []
+        rendered = []
         for item in data.features:
             qualifiers = {key: value for key, value in item.qualifiers.items() if value is not None}
             if item.color:
@@ -54,10 +57,22 @@ class GeneMapRenderer:
             except ValueError:
                 continue
             features.append(SeqFeature(location=location, type=item.feature_type, qualifiers=qualifiers))
+            rendered.append(item)
         if not features:
             return None
         record = SeqRecord(Seq("N" * data.subject_length), id=data.subject_name, features=features)
         plot = _Translator().translate_record(record).plot_with_bokeh(figure_width=figure_width, figure_height=40)
+        # dna_features_viewer emits patch rows in the input feature order; lane
+        # assignment changes their y coordinates without changing that order.
+        renderer = next(r for r in plot.renderers if isinstance(getattr(r, "glyph", None), Patches))
+        renderer.data_source.data = {
+            **renderer.data_source.data,
+            **{
+                key: [getattr(item, key) for item in rendered]
+                for key in ("annotation_id", "positions", "nucleotide_sequence", "protein_sequence")
+            },
+        }
+        attach_feature_menu(plot, renderer)
         plot.height = height
         plot.tools = [tool for tool in plot.tools if not isinstance(tool, TapTool)]
         plot.add_tools(SaveTool())
