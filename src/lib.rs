@@ -24,6 +24,7 @@ pub mod blob;
 pub mod cigar;
 pub mod circular;
 pub mod compress;
+mod database;
 pub mod db;
 pub mod features;
 pub mod gc_content;
