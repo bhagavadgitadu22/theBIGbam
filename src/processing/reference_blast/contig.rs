@@ -2,8 +2,8 @@
 
 use super::super::BLAST_ARGS;
 use super::local_hit::LocalAlignment;
-use crate::annotation_import::SequenceStore;
-use crate::db::RepeatsData;
+use crate::reference_sequences::SequenceStore;
+use crate::types::RepeatsData;
 use crate::types::ContigInfo;
 use anyhow::{Context, Result};
 use rayon::prelude::*;

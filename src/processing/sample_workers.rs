@@ -4,7 +4,7 @@ use super::annotation_data::CdsSource;
 use super::{
     process_sample, ContigLookup, MagMemberLookup, ProcessConfig, SampleProcessResult, SampleResult,
 };
-use crate::db::RepeatsData;
+use crate::types::RepeatsData;
 use crate::features::ModuleFlags;
 use anyhow::Error;
 use indicatif::ProgressBar;

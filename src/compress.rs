@@ -5,8 +5,10 @@
 //! - **Bars**: Filters positions where `value > coverage * compress_ratio`. Consecutive
 //!   significant positions are grouped into runs with average values.
 
-use crate::processing::ProcessConfig;
-use crate::types::{get_plot_type, PlotType};
+use crate::types::PlotType;
+
+mod compatibility;
+pub use compatibility::add_compressed_feature_with_stats;
 
 // ============================================================================
 // RUN STRUCTURE
@@ -89,7 +91,7 @@ pub fn compress_signal_with_reference(
 
     let mut runs = Vec::new();
     curve_ratio *= 0.01; // Convert percentage to fraction
-    bar_ratio *= 0.01;   // Convert percentage to fraction
+    bar_ratio *= 0.01; // Convert percentage to fraction
 
     // Case 1: Bars with reference - coverage-filtered single-position spikes
     if matches!(plot_type, PlotType::Bars) && reference.is_some() {
@@ -111,44 +113,227 @@ pub fn compress_signal_with_reference(
         let coverage = reference.unwrap();
         let filtered = filter_by_coverage(values, coverage, bar_ratio);
 
-        if filtered.is_empty() {
-            return runs;
-        }
+        return compress_filtered_curve(filtered, runs);
+    }
 
-        let mut run_start_idx = 0;
-        let mut current_value = filtered[0].1;
+    compress_adaptive_curve(values, curve_ratio, runs)
+}
 
-        for i in 1..filtered.len() {
-            let (pos, val) = filtered[i];
-            let prev_pos = filtered[i - 1].0;
-
-            if pos == prev_pos + 1 && (val - current_value).abs() < 1e-6 {
-                // Extend run
-            } else {
-                let run_start_pos = filtered[run_start_idx].0;
-                let run_end_pos = filtered[i - 1].0;
-                runs.push(Run {
-                    start_pos: (run_start_pos + 1) as i32,
-                    end_pos: (run_end_pos + 1) as i32,
-                    value: current_value,
-                });
-
-                run_start_idx = i;
-                current_value = val;
-            }
-        }
-
-        let run_start_pos = filtered[run_start_idx].0;
-        let run_end_pos = filtered[filtered.len() - 1].0;
-        runs.push(Run {
-            start_pos: (run_start_pos + 1) as i32,
-            end_pos: (run_end_pos + 1) as i32,
-            value: current_value,
-        });
-
+/// Merge consecutive runs with identical values (0% tolerance RLE).
+///
+/// Applied to features that should be constant along entire reads (deletions, mate flags).
+/// Only merges runs that are BOTH adjacent (end+1 == start) AND have the same value.
+#[inline]
+pub fn merge_identical_runs(runs: Vec<Run>) -> Vec<Run> {
+    if runs.is_empty() {
         return runs;
     }
 
+    let mut merged = Vec::new();
+    let mut current = runs[0].clone();
+
+    for run in runs.into_iter().skip(1) {
+        // Only merge if runs are adjacent AND have the same value
+        if current.end_pos + 1 == run.start_pos && (run.value - current.value).abs() < f32::EPSILON
+        {
+            // Adjacent runs with same value: extend the current run
+            current.end_pos = run.end_pos;
+        } else {
+            // Either not adjacent or different value: push current and start new
+            merged.push(current);
+            current = run;
+        }
+    }
+    merged.push(current);
+
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adaptive_rle_simple() {
+        // Test case from the documentation example
+        let values = vec![100.0, 102.0, 98.0, 200.0, 205.0, 95.0, 100.0];
+        let curve_ratio = 10.0; // 10% tolerance
+        let bar_ratio = 10.0; // 10% tolerance
+
+        let runs =
+            compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
+
+        // Expected runs (approximately):
+        // Run 1: positions 1-3, value ~100
+        // Run 2: positions 4-5, value ~202.5
+        // Run 3: positions 6-7, value ~97.5
+        assert_eq!(runs.len(), 3);
+
+        assert_eq!(runs[0].start_pos, 1);
+        assert_eq!(runs[0].end_pos, 3);
+        assert!((runs[0].value - 100.0).abs() < 5.0); // ~100
+
+        assert_eq!(runs[1].start_pos, 4);
+        assert_eq!(runs[1].end_pos, 5);
+        assert!((runs[1].value - 202.5).abs() < 5.0); // ~202.5
+
+        assert_eq!(runs[2].start_pos, 6);
+        assert_eq!(runs[2].end_pos, 7);
+        assert!((runs[2].value - 97.5).abs() < 5.0); // ~97.5
+    }
+
+    #[test]
+    fn test_adaptive_rle_constant() {
+        // All values the same - should produce one run
+        let values = vec![50.0; 1000];
+        let curve_ratio = 10.0;
+        let bar_ratio = 10.0;
+
+        let runs =
+            compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
+
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].start_pos, 1);
+        assert_eq!(runs[0].end_pos, 1000);
+        assert_eq!(runs[0].value, 50.0);
+    }
+
+    #[test]
+    fn test_adaptive_rle_spike() {
+        // Constant with a spike - spike should be its own run
+        let values = vec![100.0, 100.0, 500.0, 100.0, 100.0];
+        let curve_ratio = 10.0;
+        let bar_ratio = 10.0;
+
+        let runs =
+            compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
+
+        // Should have 3 runs: [1-2], [3], [4-5]
+        assert_eq!(runs.len(), 3);
+
+        assert_eq!(runs[0].start_pos, 1);
+        assert_eq!(runs[0].end_pos, 2);
+
+        assert_eq!(runs[1].start_pos, 3);
+        assert_eq!(runs[1].end_pos, 3); // Singleton run
+        assert_eq!(runs[1].value, 500.0);
+
+        assert_eq!(runs[2].start_pos, 4);
+        assert_eq!(runs[2].end_pos, 5);
+    }
+
+    #[test]
+    fn test_adaptive_rle_empty() {
+        let values: Vec<f64> = vec![];
+        let curve_ratio = 10.0;
+        let bar_ratio = 10.0;
+
+        let runs =
+            compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
+        assert_eq!(runs.len(), 0);
+    }
+
+    #[test]
+    fn test_context_aware_bars() {
+        // Test bar threshold filtering with coverage reference
+        // Scenario: constant mismatches (5) but varying coverage
+        let coverage = vec![1000.0, 1000.0, 1000.0, 50.0, 50.0, 1000.0, 1000.0];
+        let mismatches = vec![5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0];
+        let curve_ratio = 10.0; // 10% threshold
+        let bar_ratio = 10.0;
+
+        // Positions 0-2: 5 <= 0.1*1000 (100) → filtered out (insignificant at high coverage)
+        // Positions 3-4: 5 > 0.1*50 (5) → saved as run (significant at low coverage!)
+        // Positions 5-6: 5 <= 0.1*1000 (100) → filtered out (back to insignificant)
+
+        let runs = compress_signal_with_reference(
+            &mismatches,
+            Some(&coverage),
+            PlotType::Bars,
+            curve_ratio,
+            bar_ratio,
+        );
+
+        // Should have only 1 run: the low-coverage spike (others filtered out)
+        assert_eq!(runs.len(), 1);
+
+        assert_eq!(runs[0].start_pos, 4);
+        assert_eq!(runs[0].end_pos, 5);
+        assert_eq!(runs[0].value, 5.0);
+    }
+
+    #[test]
+    fn test_adaptive_rle_gradual_decline() {
+        // Gradual decline from 1000 to 500 in steps of 10
+        // Old algorithm: single run (running average drifts along)
+        // New algorithm: must break into multiple runs (range exceeds 10%)
+        let values: Vec<f64> = (0..=50).map(|i| 1000.0 - i as f64 * 10.0).collect();
+        let runs = compress_signal_with_reference(&values, None, PlotType::Curve, 10.0, 10.0);
+        // Must NOT be a single run (that would mean infinite drift)
+        assert!(
+            runs.len() > 1,
+            "gradual decline must break into multiple runs, got {}",
+            runs.len()
+        );
+    }
+
+    #[test]
+    fn test_bars_without_reference_fallback() {
+        // Test that bars without reference fall back to curve-like behavior
+        let values = vec![5.0, 5.0, 50.0, 50.0, 5.0];
+        let curve_ratio = 10.0;
+        let bar_ratio = 10.0;
+
+        let runs =
+            compress_signal_with_reference(&values, None, PlotType::Bars, curve_ratio, bar_ratio);
+
+        // Should create runs based on value changes (10x jump)
+        assert!(runs.len() >= 2); // At least spike separated
+    }
+}
+
+/// Filtered positions stay in order; adjacency and the existing f32 tolerance define a run.
+fn compress_filtered_curve(filtered: Vec<(usize, f32)>, mut runs: Vec<Run>) -> Vec<Run> {
+    if filtered.is_empty() {
+        return runs;
+    }
+
+    let mut run_start_idx = 0;
+    let mut current_value = filtered[0].1;
+
+    for i in 1..filtered.len() {
+        let (pos, val) = filtered[i];
+        let prev_pos = filtered[i - 1].0;
+
+        if pos == prev_pos + 1 && (val - current_value).abs() < 1e-6 {
+            // Extend run
+        } else {
+            let run_start_pos = filtered[run_start_idx].0;
+            let run_end_pos = filtered[i - 1].0;
+            runs.push(Run {
+                start_pos: (run_start_pos + 1) as i32,
+                end_pos: (run_end_pos + 1) as i32,
+                value: current_value,
+            });
+
+            run_start_idx = i;
+            current_value = val;
+        }
+    }
+
+    let run_start_pos = filtered[run_start_idx].0;
+    let run_end_pos = filtered[filtered.len() - 1].0;
+    runs.push(Run {
+        start_pos: (run_start_pos + 1) as i32,
+        end_pos: (run_end_pos + 1) as i32,
+        value: current_value,
+    });
+
+    runs
+}
+
+/// Nonempty unreferenced curves use min/max bounds to prevent gradual-value drift.
+fn compress_adaptive_curve(values: &[f64], curve_ratio: f64, mut runs: Vec<Run>) -> Vec<Run> {
     // Case 3: Curves without reference - standard adaptive RLE
     // Track min/max within each run to prevent drift on gradual changes
     let mut run_start = 0;
@@ -157,7 +342,7 @@ pub fn compress_signal_with_reference(
     let mut run_min = values[0];
     let mut run_max = values[0];
 
-    for i in 1..n {
+    for i in 1..values.len() {
         let val = values[i];
         let new_min = run_min.min(val);
         let new_max = run_max.max(val);
@@ -198,179 +383,4 @@ pub fn compress_signal_with_reference(
     });
 
     runs
-}
-
-/// Merge consecutive runs with identical values (0% tolerance RLE).
-///
-/// Applied to features that should be constant along entire reads (deletions, mate flags).
-/// Only merges runs that are BOTH adjacent (end+1 == start) AND have the same value.
-#[inline]
-pub fn merge_identical_runs(runs: Vec<Run>) -> Vec<Run> {
-    if runs.is_empty() {
-        return runs;
-    }
-    
-    let mut merged = Vec::new();
-    let mut current = runs[0].clone();
-    
-    for run in runs.into_iter().skip(1) {
-        // Only merge if runs are adjacent AND have the same value
-        if current.end_pos + 1 == run.start_pos && (run.value - current.value).abs() < f32::EPSILON {
-            // Adjacent runs with same value: extend the current run
-            current.end_pos = run.end_pos;
-        } else {
-            // Either not adjacent or different value: push current and start new
-            merged.push(current);
-            current = run;
-        }
-    }
-    merged.push(current);
-    
-    merged
-}
-
-
-/// Compress a feature signal with statistics (for clippings/insertions).
-///
-/// Returns the compressed runs (used for clipping run metrics).
-#[inline]
-pub fn add_compressed_feature_with_stats(
-    counts: &[f64],
-    _means: &[f64],
-    _medians: &[f64],
-    _stds: &[f64],
-    reference: Option<&[f64]>,
-    feature: &str,
-    config: &ProcessConfig,
-) -> Vec<Run> {
-    let plot_type = get_plot_type(feature);
-    compress_signal_with_reference(counts, reference, plot_type, config.bar_ratio, config.bar_ratio)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_adaptive_rle_simple() {
-        // Test case from the documentation example
-        let values = vec![100.0, 102.0, 98.0, 200.0, 205.0, 95.0, 100.0];
-        let curve_ratio = 10.0; // 10% tolerance
-        let bar_ratio = 10.0; // 10% tolerance
-        
-        let runs = compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
-        
-        // Expected runs (approximately):
-        // Run 1: positions 1-3, value ~100
-        // Run 2: positions 4-5, value ~202.5
-        // Run 3: positions 6-7, value ~97.5
-        assert_eq!(runs.len(), 3);
-        
-        assert_eq!(runs[0].start_pos, 1);
-        assert_eq!(runs[0].end_pos, 3);
-        assert!((runs[0].value - 100.0).abs() < 5.0); // ~100
-        
-        assert_eq!(runs[1].start_pos, 4);
-        assert_eq!(runs[1].end_pos, 5);
-        assert!((runs[1].value - 202.5).abs() < 5.0); // ~202.5
-        
-        assert_eq!(runs[2].start_pos, 6);
-        assert_eq!(runs[2].end_pos, 7);
-        assert!((runs[2].value - 97.5).abs() < 5.0); // ~97.5
-    }
-
-    #[test]
-    fn test_adaptive_rle_constant() {
-        // All values the same - should produce one run
-        let values = vec![50.0; 1000];
-        let curve_ratio = 10.0;
-        let bar_ratio = 10.0;
-        
-        let runs = compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
-        
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].start_pos, 1);
-        assert_eq!(runs[0].end_pos, 1000);
-        assert_eq!(runs[0].value, 50.0);
-    }
-
-    #[test]
-    fn test_adaptive_rle_spike() {
-        // Constant with a spike - spike should be its own run
-        let values = vec![100.0, 100.0, 500.0, 100.0, 100.0];
-        let curve_ratio = 10.0;
-        let bar_ratio = 10.0;
-        
-        let runs = compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
-        
-        // Should have 3 runs: [1-2], [3], [4-5]
-        assert_eq!(runs.len(), 3);
-        
-        assert_eq!(runs[0].start_pos, 1);
-        assert_eq!(runs[0].end_pos, 2);
-        
-        assert_eq!(runs[1].start_pos, 3);
-        assert_eq!(runs[1].end_pos, 3); // Singleton run
-        assert_eq!(runs[1].value, 500.0);
-        
-        assert_eq!(runs[2].start_pos, 4);
-        assert_eq!(runs[2].end_pos, 5);
-    }
-
-    #[test]
-    fn test_adaptive_rle_empty() {
-        let values: Vec<f64> = vec![];
-        let curve_ratio = 10.0;
-        let bar_ratio = 10.0;
-        
-        let runs = compress_signal_with_reference(&values, None, PlotType::Curve, curve_ratio, bar_ratio);
-        assert_eq!(runs.len(), 0);
-    }
-
-    #[test]
-    fn test_context_aware_bars() {
-        // Test bar threshold filtering with coverage reference
-        // Scenario: constant mismatches (5) but varying coverage
-        let coverage = vec![1000.0, 1000.0, 1000.0, 50.0, 50.0, 1000.0, 1000.0];
-        let mismatches = vec![5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0];
-        let curve_ratio = 10.0; // 10% threshold
-        let bar_ratio = 10.0;
-        
-        // Positions 0-2: 5 <= 0.1*1000 (100) → filtered out (insignificant at high coverage)
-        // Positions 3-4: 5 > 0.1*50 (5) → saved as run (significant at low coverage!)
-        // Positions 5-6: 5 <= 0.1*1000 (100) → filtered out (back to insignificant)
-        
-        let runs = compress_signal_with_reference(&mismatches, Some(&coverage), PlotType::Bars, curve_ratio, bar_ratio);
-        
-        // Should have only 1 run: the low-coverage spike (others filtered out)
-        assert_eq!(runs.len(), 1);
-        
-        assert_eq!(runs[0].start_pos, 4);
-        assert_eq!(runs[0].end_pos, 5);
-        assert_eq!(runs[0].value, 5.0);
-    }
-
-    #[test]
-    fn test_adaptive_rle_gradual_decline() {
-        // Gradual decline from 1000 to 500 in steps of 10
-        // Old algorithm: single run (running average drifts along)
-        // New algorithm: must break into multiple runs (range exceeds 10%)
-        let values: Vec<f64> = (0..=50).map(|i| 1000.0 - i as f64 * 10.0).collect();
-        let runs = compress_signal_with_reference(&values, None, PlotType::Curve, 10.0, 10.0);
-        // Must NOT be a single run (that would mean infinite drift)
-        assert!(runs.len() > 1, "gradual decline must break into multiple runs, got {}", runs.len());
-    }
-
-    #[test]
-    fn test_bars_without_reference_fallback() {
-        // Test that bars without reference fall back to curve-like behavior
-        let values = vec![5.0, 5.0, 50.0, 50.0, 5.0];
-        let curve_ratio = 10.0;
-        let bar_ratio = 10.0;
-        
-        let runs = compress_signal_with_reference(&values, None, PlotType::Bars, curve_ratio, bar_ratio);
-        
-        // Should create runs based on value changes (10x jump)
-        assert!(runs.len() >= 2); // At least spike separated
-    }
 }

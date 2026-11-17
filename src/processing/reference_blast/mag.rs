@@ -2,8 +2,9 @@
 
 use super::super::BLAST_ARGS;
 use super::local_hit::{InterHit, LocalAlignment};
-use crate::annotation_import::SequenceStore;
-use crate::db::{DbWriter, RepeatsData};
+use crate::reference_sequences::SequenceStore;
+use crate::db::{DbWriter};
+use crate::types::{RepeatsData};
 use crate::types::ContigInfo;
 use anyhow::{Context, Result};
 use rayon::prelude::*;

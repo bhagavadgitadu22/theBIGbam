@@ -12,6 +12,7 @@ from thebigbam.database.blob_decoder import (
     decode_raw_sparse_chunks,
     decode_zoom_standalone,
     is_sparse_zoom_blob,
+    get_zoom_reference_length,
 )
 
 from ..models.blobs import FeatureLoadRequest, MagFeatureLoadRequest
@@ -291,6 +292,7 @@ class FeatureDataService:
                     request.region.start,
                     request.region.end,
                     window_size,
+                    get_zoom_reference_length(zoom),
                 )
             if values:
                 transformed = time.perf_counter()
@@ -367,7 +369,7 @@ class FeatureDataService:
                 decoding_started = time.perf_counter()
                 for member in active_members:
                     key = (member.contig_id, None if contig_level else request.sample_id)
-                    decoded = self._raw_chunks(chunks.get(key), settings, sparse)
+                    decoded = self._raw_chunks(chunks.get(key), settings, sparse, member.length)
                     if decoded and len(decoded["x"]):
                         decoded["x"] = decoded["x"] * settings["window_size"] + member.offset
                         parts.append(decoded)
@@ -418,11 +420,16 @@ class FeatureDataService:
         return output
 
     @staticmethod
-    def _raw_chunks(chunks, settings, sparse):
+    def _raw_chunks(chunks, settings, sparse, reference_length=None):
         if not chunks:
             return None
         decoder = decode_raw_sparse_chunks if sparse else decode_raw_chunks
-        decoded = decoder(chunks, settings["scale"], settings["chunk_size"])
+        if reference_length is None:
+            decoded = decoder(chunks, settings["scale"], settings["chunk_size"])
+        else:
+            window = settings.get("window_size", 1)
+            count = (reference_length + window - 1) // window
+            decoded = decoder(chunks, settings["scale"], settings["chunk_size"], total_values=count)
         if decoded and settings.get("intervals"):
             # Explicit interval endpoints and zero anchors already define the curve.
             decoded["sparse"] = False
@@ -430,8 +437,8 @@ class FeatureDataService:
             FeatureDataService._repeat_labels(decoded)
         return decoded
 
-    def _decode_chunks(self, chunks, settings, sparse, plot_type, start, end, window_size=1):
-        decoded = self._raw_chunks(chunks, settings, sparse)
+    def _decode_chunks(self, chunks, settings, sparse, plot_type, start, end, window_size=1, reference_length=None):
+        decoded = self._raw_chunks(chunks, settings, sparse, reference_length)
         if not decoded:
             return None
         if window_size > 1:

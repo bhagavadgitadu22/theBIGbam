@@ -703,3 +703,9 @@ pub fn mean_std(values: &[f64]) -> (f64, f64) {
 
     (mean, std)
 }
+
+mod metrics;
+mod references;
+
+pub use metrics::{GCContentData, MagCoverageStats, MicrodiversityData, MisassemblyData, SideMisassemblyData, TopologyData};
+pub use references::{MagMemberLookup, RepeatsData};

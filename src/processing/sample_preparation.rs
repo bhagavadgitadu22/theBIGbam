@@ -30,7 +30,7 @@ pub(super) fn prepare_references<'a>(
     timing_file: &mut Option<fs::File>,
 ) -> Result<SampleReferences<'a>> {
     let mag_member_lookup: Option<MagMemberLookup> = if is_mag_mode {
-        Some(crate::mag_blob::build_mag_member_lookup(db_writer)?)
+        Some(crate::database::mag_lookup::build_mag_member_lookup(db_writer)?)
     } else {
         None
     };

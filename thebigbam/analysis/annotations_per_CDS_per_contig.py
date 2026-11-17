@@ -78,7 +78,7 @@ def _decode_gc_array(contig_id, contig_length, zoom_by_contig, chunks_by_contig,
     if zoom_blob is None or not chunk_rows:
         return None
 
-    data = decode_raw_chunks(chunk_rows, scale_div, chunk_sz)
+    data = decode_raw_chunks(chunk_rows, scale_div, chunk_sz, total_values=(contig_length + window_size - 1) // window_size)
 
     arr = np.full(contig_length, np.nan, dtype=np.float64)
     for i in range(len(data["x"])):

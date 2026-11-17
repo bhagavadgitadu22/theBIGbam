@@ -179,7 +179,10 @@ def _inspect_contig_feature(conn, contig_id, contig_name, feature_name, fid,
         return
 
     decoder = decode_raw_sparse_chunks if is_sparse_zoom_blob(zoom_blob) else decode_raw_chunks
-    data = decoder(chunk_rows, scale_div, chunk_sz)
+    from .blob_decoder import get_zoom_reference_length
+    length = get_zoom_reference_length(zoom_blob)
+    count = (length + gc_win - 1) // gc_win
+    data = decoder(chunk_rows, scale_div, chunk_sz, total_values=count)
     x_arr = data["x"]
     y_arr = data["y"]
 
@@ -246,10 +249,12 @@ def _inspect_sample_feature(conn, contig_id, contig_name, sample_name, sample_id
     if not chunk_rows:
         return
 
+    from .blob_decoder import get_zoom_reference_length
+    length = get_zoom_reference_length(zoom_blob)
     if sparse:
-        data = decode_raw_sparse_chunks(chunk_rows, scale_div, chunk_sz)
+        data = decode_raw_sparse_chunks(chunk_rows, scale_div, chunk_sz, total_values=length)
     else:
-        data = decode_raw_chunks(chunk_rows, scale_div, chunk_sz)
+        data = decode_raw_chunks(chunk_rows, scale_div, chunk_sz, total_values=length)
 
     _print_rows(contig_name, sample_name, feature_name, data["x"], data["y"], region_start, region_end,
                 mag_name=mag_name, mag_offset=mag_offset)

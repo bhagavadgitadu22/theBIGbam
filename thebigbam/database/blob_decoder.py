@@ -12,11 +12,6 @@ import struct
 import numpy as np
 from thebigbam_rs import decode_dense_chunk, decode_sparse_chunk
 
-try:
-    import zstandard as zstd
-except ImportError:
-    zstd = None
-
 # ============================================================================
 # Binary format magic bytes (fixed protocol constants)
 # ============================================================================
@@ -135,32 +130,57 @@ def _get_amino_acid_table():
 # ============================================================================
 
 def _zstd_decompress(data):
-    """Decompress zstd data."""
-    if zstd is None:
-        raise ImportError("zstandard package required for BLOB decoding. Install with: pip install zstandard")
-    dctx = zstd.ZstdDecompressor()
-    return dctx.decompress(data, max_output_size=100 * 1024 * 1024)  # 100MB max
+    """Decompress with the common bounded Rust implementation."""
+    from thebigbam_rs import decompress_blob
+    return bytes(decompress_blob(bytes(data)))
 
 
-def _varint_decode(data):
-    """Decode LEB128 variable-length integers from bytes."""
-    values = []
-    i = 0
-    while i < len(data):
-        val = 0
-        shift = 0
-        while True:
-            if i >= len(data):
-                break
-            byte = data[i]
-            i += 1
-            val |= (byte & 0x7F) << shift
-            shift += 7
-            if byte & 0x80 == 0:
-                break
-        values.append(val)
-    return values
 
+def _decode_integer_values(data, count=None, delta=False):
+    """Use the same strict integer/overflow contract as Rust chunk decoding."""
+    from thebigbam_rs import decode_integer_payload
+    return np.asarray(decode_integer_payload(bytes(data), count, delta), dtype=np.int64)
+
+
+def _read_sized_block(data, offset):
+    if offset < 0 or offset + 4 > len(data):
+        raise ValueError("Truncated BLOB block length")
+    size = struct.unpack_from("<I", data, offset)[0]
+    start = offset + 4
+    end = start + size
+    if end > len(data):
+        raise ValueError("Truncated BLOB block")
+    return data[start:end], end
+
+
+def get_zoom_reference_length(zoom_blob):
+    """Read the reference length used to validate base chunks; None means no blob."""
+    if zoom_blob is None:
+        return None
+    if len(zoom_blob) < 16 or bytes(zoom_blob[:4]) != ZOOM_MAGIC:
+        raise ValueError("Invalid standalone zoom header")
+    return struct.unpack_from("<I", zoom_blob, 8)[0]
+
+
+def _validate_positions(positions, length=None, chunk_index=None, chunk_size=None):
+    if np.any(positions < 0) or np.any(positions[1:] < positions[:-1]):
+        raise ValueError("Invalid sparse positions: negative or unsorted")
+    if length is not None and np.any(positions >= length):
+        raise ValueError("Sparse position outside reference")
+    if chunk_index is not None and np.any(positions // chunk_size != chunk_index):
+        raise ValueError("Sparse position outside chunk")
+
+
+def _validate_chunk_rows(chunk_rows, chunk_size, total_values=None):
+    if chunk_size <= 0 or (total_values is not None and total_values < 0):
+        raise ValueError("Invalid chunk size or reference length")
+    previous = -1
+    for index, _ in chunk_rows:
+        if index < 0 or index <= previous:
+            raise ValueError("Chunk indices must be nonnegative, unique and increasing")
+        if total_values is not None and index * chunk_size >= total_values:
+            raise ValueError("Chunk outside reference")
+        previous = index
 
 
 # ============================================================================
@@ -209,30 +229,25 @@ def _parse_header(blob):
 # Dense BLOB Decoding
 # ============================================================================
 
-def _decode_dense_base(blob, header):
+def _decode_dense_base(blob, header, window_size=1):
     """Decode dense base-resolution data from BLOB."""
     offset = header["base_block_offset"]
+    if offset < 0 or offset + 6 > len(blob):
+        raise ValueError("Truncated dense base header")
     num_chunks = struct.unpack_from("<H", blob, offset)[0]
     offset += 6
-
+    if window_size <= 0:
+        raise ValueError("Invalid window size")
+    length = (header["contig_length"] + window_size - 1) // window_size
+    if num_chunks != (length + 65535) // 65536:
+        raise ValueError("Dense chunk count does not match reference length")
     all_chunks = []
-    for _ in range(num_chunks):
-        compressed_size = struct.unpack_from("<I", blob, offset)[0]
-        offset += 4
-        compressed_data = blob[offset:offset + compressed_size]
-        offset += compressed_size
-
-        # Decompress: zstd → varint → vectorized zigzag+delta
-        decompressed = _zstd_decompress(compressed_data)
-        unsigned_vals = _varint_decode(decompressed)
-        arr = np.array(unsigned_vals, dtype=np.int64)
-        chunk_values = np.cumsum((arr >> 1) ^ -(arr & 1))
-        all_chunks.append(chunk_values)
-
-    # Trim to contig length (last chunk may have padding)
-    contig_length = header["contig_length"]
+    for index in range(num_chunks):
+        compressed_data, offset = _read_sized_block(blob, offset)
+        expected = min(65536, length - index * 65536)
+        all_chunks.append(np.asarray(decode_dense_chunk(compressed_data, expected), dtype=np.int64))
     values = np.concatenate(all_chunks) if all_chunks else np.array([], dtype=np.int64)
-    return values[:contig_length].astype(np.int32)
+    return values.astype(np.int32)
 
 
 # ============================================================================
@@ -242,59 +257,49 @@ def _decode_dense_base(blob, header):
 def _decode_sparse_base(blob, header):
     """Decode sparse base-resolution data from BLOB."""
     offset = header["base_block_offset"]
+    if offset < 0 or offset + 4 > len(blob):
+        raise ValueError("Truncated sparse base header")
     event_count = struct.unpack_from("<I", blob, offset)[0]
     offset += 4
-
     if event_count == 0:
         return np.array([], dtype=np.uint32), np.array([], dtype=np.int32)
-
-    # Positions: compressed block
-    pos_compressed_size = struct.unpack_from("<I", blob, offset)[0]
-    offset += 4
-    pos_data = _zstd_decompress(blob[offset:offset + pos_compressed_size])
-    offset += pos_compressed_size
-
-    pos_arr = np.array(_varint_decode(pos_data), dtype=np.int64)
-    positions = np.cumsum((pos_arr >> 1) ^ -(pos_arr & 1))  # vectorized zigzag+delta
-
-    # Values: compressed block
-    val_compressed_size = struct.unpack_from("<I", blob, offset)[0]
-    offset += 4
-    val_data = _zstd_decompress(blob[offset:offset + val_compressed_size])
-    offset += val_compressed_size
-
-    val_arr = np.array(_varint_decode(val_data), dtype=np.int64)
-    values = (val_arr >> 1) ^ -(val_arr & 1)  # vectorized zigzag (no delta for values)
-
-    return positions[:event_count].astype(np.uint32), values[:event_count].astype(np.int32)
+    positions, offset = _read_sized_block(blob, offset)
+    values, offset = _read_sized_block(blob, offset)
+    # Legacy full BLOBs store metadata separately; validate their base frame using
+    # the current common chunk decoder, with an explicit no-metadata flags byte.
+    frame = (struct.pack("<II", event_count, len(positions)) + positions
+             + struct.pack("<I", len(values)) + values + b"\x00")
+    pos, val = decode_sparse_chunk(frame, contig_length=header["contig_length"])
+    return np.asarray(pos, dtype=np.uint32), np.asarray(val, dtype=np.int32)
 
 
-def decode_raw_chunks(chunk_rows, scale_divisor, chunk_size):
-    """Decode raw chunk blobs fetched from Feature_blob_chunk / Contig_blob_chunk.
+def decode_raw_chunks(chunk_rows, scale_divisor, chunk_size, total_values=None):
+    """Decode dense rows, preserving chunk coordinates and validating known counts.
 
-    Args:
-        chunk_rows: list of (chunk_idx, raw_bytes) sorted by chunk_idx
-        scale_divisor: value scale divisor (from get_blob_scale())
-        chunk_size: positions per chunk (from get_chunk_size())
-
-    Returns dict: {"x": ndarray, "y": ndarray, "sparse": False}
+    total_values is the logical array length (window count for GC tracks). Without
+    it, only the last supplied chunk may be short; its exact length is unavailable.
     """
-    all_chunks = []
-    first_chunk_idx = chunk_rows[0][0] if chunk_rows else 0
-    for _chunk_idx, raw_bytes in chunk_rows:
-        if isinstance(raw_bytes, memoryview):
-            raw_bytes = bytes(raw_bytes)
-        chunk_values = np.array(decode_dense_chunk(raw_bytes), dtype=np.int64)
-        all_chunks.append(chunk_values)
-
-    values = np.concatenate(all_chunks) if all_chunks else np.array([], dtype=np.int64)
-    base_offset = first_chunk_idx * chunk_size
-    n = len(values)
-    x = np.arange(base_offset, base_offset + n, dtype=np.uint32)
-    values = values.astype(np.float64)
+    _validate_chunk_rows(chunk_rows, chunk_size, total_values)
+    all_chunks, coordinates = [], []
+    for row, (chunk_index, raw_bytes) in enumerate(chunk_rows):
+        expected = None
+        if total_values is not None:
+            expected = min(chunk_size, total_values - chunk_index * chunk_size)
+        elif row < len(chunk_rows) - 1:
+            expected = chunk_size
+        values = np.asarray(decode_dense_chunk(bytes(raw_bytes), expected), dtype=np.int64)
+        if not 0 < len(values) <= chunk_size:
+            raise ValueError("Invalid dense chunk value count")
+        start = chunk_index * chunk_size
+        if start + len(values) > 2**32:
+            raise ValueError("Dense coordinates exceed u32 range")
+        coordinates.append(np.arange(start, start + len(values), dtype=np.uint32))
+        all_chunks.append(values)
+    x = np.concatenate(coordinates) if coordinates else np.array([], dtype=np.uint32)
+    y = np.concatenate(all_chunks).astype(np.float64) if all_chunks else np.array([], dtype=np.float64)
     if scale_divisor != 1:
-        values = values / scale_divisor
-    return {"x": x, "y": values, "sparse": False}
+        y = y / scale_divisor
+    return {"x": x, "y": y, "sparse": False}
 
 
 
@@ -357,7 +362,12 @@ def _decode_chunk_metadata(meta_data, event_count, has_stats, has_sequence, has_
     return result
 
 
-def decode_raw_sparse_chunks(chunk_rows, scale_divisor, chunk_size):
+def _validated_sparse_chunk(data):
+    from thebigbam_rs import decode_sparse_chunk_with_metadata
+    return decode_sparse_chunk_with_metadata(bytes(data))
+
+
+def decode_raw_sparse_chunks(chunk_rows, scale_divisor, chunk_size, total_values=None):
     """Decode raw sparse chunk blobs from Feature_blob_chunk / Contig_blob_chunk.
 
     Each chunk blob format:
@@ -373,55 +383,40 @@ def decode_raw_sparse_chunks(chunk_rows, scale_divisor, chunk_size):
 
     Returns dict: {"x": ndarray, "y": ndarray, "sparse": True, ...metadata}
     """
+    _validate_chunk_rows(chunk_rows, chunk_size, total_values)
     all_positions = []
     all_values = []
     all_meta = {}
 
-    for _chunk_idx, raw_bytes in chunk_rows:
+    for chunk_index, raw_bytes in chunk_rows:
         if isinstance(raw_bytes, memoryview):
             raw_bytes = bytes(raw_bytes)
-        if not raw_bytes:
-            continue
-
-        event_count = struct.unpack_from("<I", raw_bytes, 0)[0]
+        # Rust validates the entire frame, including metadata, before returning.
+        pos_list, val_list, flags_byte, meta_data = _validated_sparse_chunk(raw_bytes)
+        event_count = len(pos_list)
         if event_count == 0:
             continue
-
-        # Decode positions + values in Rust (zstd + varint + zigzag + delta)
-        pos_list, val_list = decode_sparse_chunk(raw_bytes)
         positions = np.array(pos_list, dtype=np.int64)
         values = np.array(val_list, dtype=np.int64)
 
-        all_positions.append(positions[:event_count])
-        all_values.append(values[:event_count])
+        _validate_positions(positions, total_values, chunk_index, chunk_size)
+        if len(values) != event_count:
+            raise ValueError("Sparse position/value counts differ")
+        all_positions.append(positions)
+        all_values.append(values)
 
-        # Advance offset past positions and values to reach metadata
-        off = 4
-        pos_size = struct.unpack_from("<I", raw_bytes, off)[0]
-        off += 4 + pos_size
-        val_size = struct.unpack_from("<I", raw_bytes, off)[0]
-        off += 4 + val_size
-
-        # Metadata — flags byte encodes which fields are present (same as BLOB header flags)
-        if off < len(raw_bytes):
-            flags_byte = raw_bytes[off]
-            off += 1
-            if flags_byte:
-                has_stats = bool(flags_byte & 0x02)
-                has_seq = bool(flags_byte & 0x04)
-                has_codons = bool(flags_byte & 0x08)
-                has_partner = bool(flags_byte & 0x10)
-                meta_size = struct.unpack_from("<I", raw_bytes, off)[0]
-                off += 4
-                meta_data = _zstd_decompress(raw_bytes[off:off + meta_size])
-                chunk_meta = _decode_chunk_metadata(meta_data, event_count, has_stats, has_seq, has_codons, has_partner)
-                for key, val in chunk_meta.items():
-                    if key not in all_meta:
-                        all_meta[key] = []
-                    if isinstance(val, np.ndarray):
-                        all_meta[key].append(val)
-                    elif isinstance(val, list):
-                        all_meta[key].extend(val)
+        if meta_data is not None:
+            chunk_meta = _decode_chunk_metadata(
+                meta_data, event_count, bool(flags_byte & 0x02), bool(flags_byte & 0x04),
+                bool(flags_byte & 0x08), bool(flags_byte & 0x10),
+            )
+            for key, val in chunk_meta.items():
+                if key not in all_meta:
+                    all_meta[key] = []
+                if isinstance(val, np.ndarray):
+                    all_meta[key].append(val)
+                elif isinstance(val, list):
+                    all_meta[key].extend(val)
 
     if not all_positions:
         return {"x": np.array([], dtype=np.uint32), "y": np.array([], dtype=np.float64), "sparse": True}
@@ -529,6 +524,31 @@ def _decode_sparse_metadata(blob, header, event_count):
 # Zoom Level Decoding
 # ============================================================================
 
+def _decode_zoom_level(level_data, sparse, num_bins):
+    if not sparse:
+        if len(level_data) != num_bins * 4:
+            raise ValueError("Dense zoom value count does not match reference length")
+        return [{"mean": int(v)} for v in np.frombuffer(level_data, dtype="<i4")]
+    if len(level_data) < 4:
+        raise ValueError("Truncated sparse zoom header")
+    count = struct.unpack_from("<I", level_data, 0)[0]
+    offset = 4
+    if count == 0:
+        if len(level_data) != 4:
+            raise ValueError("Trailing sparse zoom payload")
+        return []
+    indices, offset = _read_sized_block(level_data, offset)
+    values, offset = _read_sized_block(level_data, offset)
+    if offset != len(level_data):
+        raise ValueError("Trailing sparse zoom payload")
+    indices = _decode_integer_values(indices, count, delta=True)
+    values = _decode_integer_values(values, count)
+    _validate_positions(indices, num_bins)
+    if np.any(indices[1:] == indices[:-1]):
+        raise ValueError("Duplicate sparse zoom bin")
+    return [{"idx": int(i), "max": int(v), "mean": int(v)} for i, v in zip(indices, values)]
+
+
 def _decode_zoom_levels(blob, header, zoom_bin_sizes):
     """Decode all zoom levels from BLOB.
 
@@ -540,50 +560,14 @@ def _decode_zoom_levels(blob, header, zoom_bin_sizes):
 
     effective_bins = [10000] if header["num_zoom_levels"] == 1 else zoom_bin_sizes
     for level_idx in range(header["num_zoom_levels"]):
-        compressed_size = struct.unpack_from("<I", blob, offset)[0]
-        offset += 4
-        level_data = _zstd_decompress(blob[offset:offset + compressed_size])
-        offset += compressed_size
+        compressed, offset = _read_sized_block(blob, offset)
+        level_data = _zstd_decompress(compressed)
 
         bin_size = effective_bins[level_idx] if level_idx < len(effective_bins) else 10000
         contig_length = header["contig_length"]
         num_bins = (contig_length + bin_size - 1) // bin_size
 
-        # Simplified format: sparse stores only nonzero bins, dense stores mean per bin
-        if is_sparse:
-            # Sparse: nonzero_count + delta-encoded bin_indices + zigzag-encoded max_values
-            pos = 0
-            nonzero_count = struct.unpack_from("<I", level_data, pos)[0]
-            pos += 4
-            bins = []
-            if nonzero_count > 0:
-                # Bin indices: length-prefixed varint block, delta+zigzag encoded
-                idx_len = struct.unpack_from("<I", level_data, pos)[0]
-                pos += 4
-                idx_unsigned = _varint_decode(level_data[pos:pos + idx_len])
-                pos += idx_len
-                idx_arr = np.array(idx_unsigned, dtype=np.int64)
-                bin_indices = np.cumsum((idx_arr >> 1) ^ -(idx_arr & 1))
-
-                # Max values: length-prefixed varint block, zigzag encoded
-                val_len = struct.unpack_from("<I", level_data, pos)[0]
-                pos += 4
-                val_unsigned = _varint_decode(level_data[pos:pos + val_len])
-                val_arr = np.array(val_unsigned, dtype=np.int64)
-                val_values = (val_arr >> 1) ^ -(val_arr & 1)
-
-                for i in range(nonzero_count):
-                    bins.append({"idx": bin_indices[i], "max": val_values[i], "mean": val_values[i]})
-        else:
-            # Dense: only mean(i32) = 4 bytes per bin
-            bins = []
-            pos = 0
-            for _ in range(num_bins):
-                if pos + 4 > len(level_data):
-                    break
-                mean_val = struct.unpack_from("<i", level_data, pos)[0]
-                pos += 4
-                bins.append({"mean": mean_val})
+        bins = _decode_zoom_level(level_data, is_sparse, num_bins)
 
         levels.append({"bin_size": bin_size, "bins": bins})
 
@@ -594,13 +578,14 @@ def _decode_zoom_levels(blob, header, zoom_bin_sizes):
 # Public API
 # ============================================================================
 
-def decode_blob(blob_bytes, scale_divisor):
+def decode_blob(blob_bytes, scale_divisor, window_size=1):
     """
     Decode a Feature_blob BLOB to arrays.
 
     Args:
         blob_bytes: Raw BLOB bytes
         scale_divisor: value scale divisor (from get_blob_scale())
+        window_size: logical value width for legacy windowed dense blobs (default 1)
 
     Returns dict:
     - For dense: {"x": ndarray, "y": ndarray}
@@ -627,16 +612,12 @@ def decode_blob(blob_bytes, scale_divisor):
         return result
     else:
         # decode_blob always decodes all chunks (no range)
-        values = _decode_dense_base(blob_bytes, header)
+        values = _decode_dense_base(blob_bytes, header, window_size)
         n = len(values)
-        contig_length = header["contig_length"]
-        if n > 0 and n < contig_length:
-            # Windowed data (e.g. GC content 500bp, GC skew 1000bp): convert indices to window midpoints
-            window_size = contig_length // n
-            x = np.arange(n, dtype=np.uint32) * window_size + window_size // 2
-        else:
-            # Base-pair resolution: index = position
-            x = np.arange(n, dtype=np.uint32)
+        # Legacy windowed blobs now require their known window size explicitly.
+        x = np.arange(n, dtype=np.uint32) * window_size
+        if window_size > 1:
+            x = x + window_size // 2
         return {
             "x": x,
             "y": values.astype(np.float64) / scale if scale != 1 else values.astype(np.float64),
@@ -755,53 +736,15 @@ def decode_zoom_standalone(zoom_blob_bytes, target_bin_size, scale_divisor, zoom
     # Decode zoom levels from offset 16, only decompressing wanted levels.
     offset = 16
     for level_idx in range(num_zoom_levels):
-        if offset + 4 > len(zoom_blob_bytes):
-            break
-        compressed_size = struct.unpack_from("<I", zoom_blob_bytes, offset)[0]
-        offset += 4
-        if offset + compressed_size > len(zoom_blob_bytes):
-            break
-
+        compressed, offset = _read_sized_block(zoom_blob_bytes, offset)
         if level_idx not in wanted_indices:
-            offset += compressed_size
             continue
-
-        level_data = _zstd_decompress(zoom_blob_bytes[offset:offset + compressed_size])
-        offset += compressed_size
+        level_data = _zstd_decompress(compressed)
 
         bin_size = effective_bins[level_idx] if level_idx < len(effective_bins) else 10000
         num_bins = (contig_length + bin_size - 1) // bin_size
 
-        if is_sparse:
-            pos = 0
-            nonzero_count = struct.unpack_from("<I", level_data, pos)[0]
-            pos += 4
-            bins = []
-            if nonzero_count > 0:
-                idx_len = struct.unpack_from("<I", level_data, pos)[0]
-                pos += 4
-                idx_unsigned = _varint_decode(level_data[pos:pos + idx_len])
-                pos += idx_len
-                idx_arr = np.array(idx_unsigned, dtype=np.int64)
-                bin_indices = np.cumsum((idx_arr >> 1) ^ -(idx_arr & 1))
-
-                val_len = struct.unpack_from("<I", level_data, pos)[0]
-                pos += 4
-                val_unsigned = _varint_decode(level_data[pos:pos + val_len])
-                val_arr = np.array(val_unsigned, dtype=np.int64)
-                val_values = (val_arr >> 1) ^ -(val_arr & 1)
-
-                for i in range(nonzero_count):
-                    bins.append({"idx": bin_indices[i], "max": val_values[i], "mean": val_values[i]})
-        else:
-            bins = []
-            pos = 0
-            for _ in range(num_bins):
-                if pos + 4 > len(level_data):
-                    break
-                mean_val = struct.unpack_from("<i", level_data, pos)[0]
-                pos += 4
-                bins.append({"mean": mean_val})
+        bins = _decode_zoom_level(level_data, is_sparse, num_bins)
 
         return _zoom_bins_to_dict(bins, bin_size, contig_length, scale, is_sparse)
 

@@ -1,7 +1,8 @@
 //! Strict parsing and bounded persistence of global BLAST output.
 
 use super::super::local_hit::InterHit;
-use crate::db::{DbWriter, RepeatsData};
+use crate::db::{DbWriter};
+use crate::types::{RepeatsData};
 use crate::types::ContigInfo;
 use anyhow::{Context, Result};
 use std::collections::HashMap;

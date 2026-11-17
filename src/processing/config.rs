@@ -1,7 +1,6 @@
 //! Processing configuration and stable input-mode/search contracts.
 
 use anyhow::Result;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize},
@@ -49,9 +48,7 @@ pub struct MagInput {
     pub asm_path: Option<PathBuf>,
 }
 
-/// Contig→MAG membership mapping, built once per run from mag_contig_map + DB IDs.
-/// Maps contig_name → (mag_name, mag_id, offset_in_mag, mag_length).
-pub type MagMemberLookup = HashMap<String, (String, i64, u32, u32)>;
+pub use crate::types::MagMemberLookup;
 
 /// Shared nucleotide search parameters for reference and candidate scopes.
 pub(crate) const BLAST_ARGS: &[&str] = &[

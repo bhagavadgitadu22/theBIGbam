@@ -63,7 +63,7 @@ def test_mag_termini_flags_use_sample_status_and_member_offsets(monkeypatch):
     monkeypatch.setattr(
         module,
         "decode_raw_chunks",
-        lambda rows, scale, chunk_size: {
+        lambda rows, scale, chunk_size, total_values=None: {
             "x": np.asarray([0, 1]),
             "y": np.asarray([2.0, 3.0]),
             "sparse": False,
@@ -106,7 +106,7 @@ def test_contig_service_decodes_and_thresholds_without_sql(monkeypatch):
     monkeypatch.setattr(
         module,
         "decode_raw_chunks",
-        lambda rows, scale, chunk_size: {
+        lambda rows, scale, chunk_size, total_values=None: {
             "x": np.asarray([0, 1, 2]),
             "y": np.asarray([0.2, 0.5, 0.8]),
             "sparse": False,
@@ -127,7 +127,7 @@ def test_mag_service_fetches_all_member_chunks_once(monkeypatch):
     monkeypatch.setattr(
         module,
         "decode_raw_chunks",
-        lambda rows, scale, chunk_size: {
+        lambda rows, scale, chunk_size, total_values=None: {
             "x": np.asarray([0, 1]),
             "y": np.asarray([float(rows[0][1][0])] * 2),
             "sparse": False,
@@ -152,7 +152,7 @@ def test_mag_raw_service_fetches_only_members_overlapping_region(monkeypatch):
     monkeypatch.setattr(
         module,
         "decode_raw_chunks",
-        lambda rows, scale, chunk_size: {
+        lambda rows, scale, chunk_size, total_values=None: {
             "x": np.asarray([0, 1]),
             "y": np.asarray([float(rows[0][1][0])] * 2),
             "sparse": False,

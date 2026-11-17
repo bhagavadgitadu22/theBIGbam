@@ -1,6 +1,7 @@
 //! Existing database integration regressions, grouped by behavior.
 
 use super::*;
+use crate::types::GCContentData;
 use crate::database::views::drop_empty_tables;
 use crate::gc_content::{GCStats, GCSkewStats};
 

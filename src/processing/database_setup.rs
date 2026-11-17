@@ -3,7 +3,8 @@
 
 use super::references::PreparedReferences;
 use super::{BlastMode, ProcessConfig, ViewMode};
-use crate::db::{DbWriter, RepeatsData};
+use crate::db::{DbWriter};
+use crate::types::{RepeatsData};
 use crate::types::{ContigInfo, FeatureAnnotation};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -206,7 +207,7 @@ fn read_repeat_table(
     for row in rows {
         let (cid, p1, p2, p1p, p2p, pident_int) = row?;
         if let Some(name) = id_to_name.get(&cid) {
-            repeats_from_db.push(crate::db::RepeatsData {
+            repeats_from_db.push(crate::types::RepeatsData {
                 contig_name: name.clone(),
                 position1: p1,
                 position2: p2,

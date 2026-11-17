@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::annotation_import::SequenceStore;
-use crate::db::{DbWriter, RepeatsData};
+use crate::reference_sequences::SequenceStore;
+use crate::db::{DbWriter};
+use crate::types::{RepeatsData};
 use crate::processing_phage_packaging::{is_valid_terminal_repeat, PhageTerminiConfig};
 
 type SearchResult = std::result::Result<Arc<Vec<RepeatsData>>, String>;

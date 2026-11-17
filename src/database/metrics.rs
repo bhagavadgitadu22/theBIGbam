@@ -172,65 +172,19 @@ pub(crate) fn write_topology(
     Ok(())
 }
 
-/// Misassembly data for a contig (≥50% prevalence threshold).
-#[derive(Clone, Debug)]
-pub struct MisassemblyData {
-    pub contig_id: i64,
-    pub contig_name: String,
-    pub mismatches_count: i64,
-    pub deletions_count: i64,
-    pub insertions_count: i64,
-    pub clippings_count: i64,
-    pub collapse_bp: i64,
-    pub expansion_bp: i64,
-}
+pub use crate::types::MisassemblyData;
 
-/// Microdiversity data for a contig (≥10% prevalence threshold).
-#[derive(Clone, Debug)]
-pub struct MicrodiversityData {
-    pub contig_id: i64,
-    pub contig_name: String,
-    pub mismatches_count: i64,
-    pub deletions_count: i64,
-    pub insertions_count: i64,
-    pub clippings_count: i64,
-    pub microdiverse_bp_on_reference: i64,
-    pub microdiverse_bp_on_reads: i64,
-}
+pub use crate::types::MicrodiversityData;
 
-/// Side misassembly data for a contig (left/right clipping events with ≥50% prevalence).
-#[derive(Clone, Debug)]
-pub struct SideMisassemblyData {
-    pub contig_id: i64,
-    pub contig_name: String,
-    pub coverage_first_position: u64,
-    pub contig_start_collapse_percentage: Option<i32>,
-    pub contig_start_collapse_bp: Option<i32>,
-    pub contig_start_expansion_bp: Option<i32>,
-    pub coverage_last_position: u64,
-    pub contig_end_collapse_percentage: Option<i32>,
-    pub contig_end_collapse_bp: Option<i32>,
-    pub contig_end_expansion_bp: Option<i32>,
-    pub contig_end_misjoint_mates: Option<u64>,
-}
+pub use crate::types::SideMisassemblyData;
 
-/// Topology data for a contig (circularisation metrics).
-#[derive(Clone, Debug)]
-pub struct TopologyData {
-    pub contig_id: i64,
-    pub contig_name: String,
-    pub circularising_reads: Option<u64>,
-    pub circularising_reads_percentage: Option<i32>,
-    pub median_circularising_len: Option<i64>,
-    pub circularising_inserts: Option<u64>,
-    pub circularising_insert_size_deviation: Option<i32>,
-}
+pub use crate::types::TopologyData;
 
 pub(crate) fn write_mag_coverage(
     conn: &Connection,
     mag_id: i64,
     sample_id: i64,
-    s: &crate::mag_blob::MagCoverageStats,
+    s: &crate::types::MagCoverageStats,
 ) -> Result<()> {
     let mut appender = conn
         .appender("MAG_coverage")
@@ -245,7 +199,7 @@ pub(crate) fn write_mag_coverage(
 pub(crate) fn write_mag_coverages(
     conn: &Connection,
     sample_id: i64,
-    results: &[(String, i64, crate::mag_blob::MagCoverageStats)],
+    results: &[(String, i64, crate::types::MagCoverageStats)],
 ) -> Result<()> {
     if results.is_empty() {
         return Ok(());
@@ -262,7 +216,7 @@ fn append_mag_coverage(
     appender: &mut Appender<'_>,
     mag_id: i64,
     sample_id: i64,
-    s: &crate::mag_blob::MagCoverageStats,
+    s: &crate::types::MagCoverageStats,
 ) -> Result<()> {
     appender.append_row(params![
         mag_id,

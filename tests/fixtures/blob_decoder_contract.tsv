@@ -1,0 +1,13 @@
+# name delta count hex expected (comma-separated signed values, or error)
+empty	0	0	-	-
+zero	0	1	00	0
+signed_limits	0	2	ffffffff0ffeffffff0f	-2147483648,2147483647
+valid_delta	1	4	14040503	10,12,9,7
+truncated	0	1	80	error
+oversized	0	1	8080808010	error
+unterminated	0	1	808080808000	error
+noncanonical	0	1	8000	error
+missing_value	0	2	00	error
+extra_value	0	1	0000	error
+positive_delta_overflow	1	2	feffffff0f02	error
+negative_delta_overflow	1	2	ffffffff0f01	error

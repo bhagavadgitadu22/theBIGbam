@@ -188,7 +188,7 @@ def _decode_contig_features(conn, contig_id, contig_length, zoom_by_contig, chun
             result[name] = np.zeros(contig_length, dtype=np.float64)
             continue
         scale_div = get_blob_scale(conn, name)
-        data = decode_raw_chunks(chunks_map[fid], scale_div, chunk_sz)
+        data = decode_raw_chunks(chunks_map[fid], scale_div, chunk_sz, total_values=contig_length)
         arr = np.zeros(contig_length, dtype=np.float64)
         x, y = data["x"], data["y"]
         valid = x < contig_length
@@ -202,7 +202,7 @@ def _decode_contig_features(conn, contig_id, contig_length, zoom_by_contig, chun
             result[name] = _empty_sparse
             continue
         scale_div = get_blob_scale(conn, name)
-        result[name] = decode_raw_sparse_chunks(chunks_map[fid], scale_div, chunk_sz)
+        result[name] = decode_raw_sparse_chunks(chunks_map[fid], scale_div, chunk_sz, total_values=contig_length)
 
     return result
 

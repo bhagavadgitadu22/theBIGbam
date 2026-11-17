@@ -1,7 +1,7 @@
 //! Forgiving alignment fields shared by contig and MAG reference searches.
 //! Global reference search deliberately retains its stricter parser.
 
-use crate::db::RepeatsData;
+use crate::types::RepeatsData;
 
 pub(super) type InterHit = (String, String, i32, i32, i32, i32, f64);
 

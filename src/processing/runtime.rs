@@ -1,7 +1,7 @@
 //! Per-run sample configuration and database-backed terminal-repeat search setup.
 
 use super::ProcessConfig;
-use crate::annotation_import::SequenceStore;
+use crate::reference_sequences::SequenceStore;
 use crate::db::DbWriter;
 use crate::features::ModuleFlags;
 use crate::terminal_repeats::TerminalRepeatSearch;

@@ -9,8 +9,9 @@ use super::{
     database_setup, finalization, process_samples_parallel, runtime, BlastMode, ProcessConfig,
     ProcessResult, ViewMode,
 };
-use crate::annotation_import::SequenceStore;
-use crate::db::{DbWriter, RepeatsData};
+use crate::reference_sequences::SequenceStore;
+use crate::db::{DbWriter};
+use crate::types::{RepeatsData};
 use crate::features::ModuleFlags;
 use crate::types::{ContigInfo, FeatureAnnotation};
 use anyhow::{Context, Result};

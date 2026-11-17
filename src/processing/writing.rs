@@ -1,7 +1,9 @@
 //! Filtering and persistence shared by collected sample execution paths.
 //! Schedulers retain progress reporting, failure counts, and wall-clock ownership.
-use super::{get_rss_mb, mag_coverage_fails, SampleTimings};
-use crate::db::{DbWriter, MicrodiversityData, MisassemblyData, SideMisassemblyData, TopologyData};
+use super::diagnostics::{get_rss_mb, SampleTimings};
+use super::mag_coverage_fails;
+use crate::db::DbWriter;
+use crate::types::{MicrodiversityData, MisassemblyData, SideMisassemblyData, TopologyData};
 use crate::types::{PackagingData, PresenceData, SequencingType};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -179,7 +181,7 @@ pub(super) fn filter_failing_mags(
     let s_af = crate::types::get_column_scale("Coverage", "Aligned_fraction_percentage");
     let s_m = crate::types::get_column_scale("Coverage", "Coverage_mean");
 
-    let stats_by_name: HashMap<&str, &crate::mag_blob::MagCoverageStats> = mag_results
+    let stats_by_name: HashMap<&str, &crate::types::MagCoverageStats> = mag_results
         .iter()
         .map(|(name, _, stats)| (name.as_str(), stats))
         .collect();
@@ -215,7 +217,7 @@ pub(super) fn filter_failing_mags(
     (drop_set, n_dropped)
 }
 
-pub(super) type MagResultVec = Vec<(String, i64, crate::mag_blob::MagCoverageStats)>;
+pub(super) type MagResultVec = Vec<(String, i64, crate::types::MagCoverageStats)>;
 
 /// Apply a contig drop set to all per-sample data vectors, removing entries
 /// whose contig_name is in `drop`. Also filters `mag_results` by resolving

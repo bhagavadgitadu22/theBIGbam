@@ -1,4 +1,5 @@
 use super::*;
+use crate::gc_content::{GCSkewStats, GCStats};
 use crate::types::{ContigInfo, ValueScale};
 
 #[test]

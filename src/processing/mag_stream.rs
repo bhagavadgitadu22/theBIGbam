@@ -6,9 +6,8 @@ use super::{
     mag_coverage_fails, process_sample_with_mag_sink, ContigLookup, MagGroupResult,
     MagMemberLookup, MagStreamMessage, ProcessConfig, SampleProcessResult,
 };
-use crate::db::{
-    DbWriter, MicrodiversityData, MisassemblyData, RepeatsData, SideMisassemblyData, TopologyData,
-};
+use crate::db::{DbWriter};
+use crate::types::{MicrodiversityData, MisassemblyData, RepeatsData, SideMisassemblyData, TopologyData};
 use crate::features::ModuleFlags;
 use crate::types::{PackagingData, PresenceData, SequencingType};
 use anyhow::{Context, Result};

@@ -3,8 +3,9 @@
 use super::diagnostics::get_rss_mb;
 use super::reference_processing::has_sequence;
 use super::ProcessConfig;
-use crate::annotation_import::SequenceStore;
-use crate::db::{DbWriter, GCContentData};
+use crate::reference_sequences::SequenceStore;
+use crate::db::{DbWriter};
+use crate::types::{GCContentData};
 use crate::gc_content::compute_gc_content_and_skew;
 use crate::types::ContigInfo;
 use anyhow::Result;

@@ -3,8 +3,9 @@
 use super::diagnostics::get_rss_mb;
 use super::reference_blast::{run_autoblast, run_mag_interblast};
 use super::{reference_blast, reference_gc, BlastMode, ProcessConfig, ViewMode, BLAST_PARAMETERS};
-use crate::annotation_import::SequenceStore;
-use crate::db::{DbWriter, RepeatsData};
+use crate::reference_sequences::SequenceStore;
+use crate::db::{DbWriter};
+use crate::types::{RepeatsData};
 use crate::types::ContigInfo;
 use anyhow::Result;
 use std::collections::HashSet;

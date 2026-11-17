@@ -17,3 +17,5 @@ pub(crate) mod schema;
 pub(crate) mod views;
 
 pub(crate) mod writer;
+
+pub(crate) mod mag_lookup;

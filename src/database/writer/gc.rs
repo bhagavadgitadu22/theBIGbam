@@ -8,23 +8,14 @@ use super::DbWriter;
 use crate::blob::{encode_contig_dense_blob, EncodedBlob};
 use crate::database::reporting::BlobSize;
 use crate::gc_content::{
-    GCSkewStats, GCStats, DEFAULT_GC_CONTENT_WINDOW_SIZE, DEFAULT_GC_SKEW_WINDOW_SIZE,
+    DEFAULT_GC_CONTENT_WINDOW_SIZE, DEFAULT_GC_SKEW_WINDOW_SIZE,
 };
 use crate::types::feature_name_to_id;
 
 #[cfg(test)]
 mod tests;
 
-/// GC content data for a contig.
-/// Contains per-window GC content and GC skew values with statistics.
-#[derive(Clone, Debug)]
-pub struct GCContentData {
-    pub contig_name: String,
-    pub gc_values: Vec<u8>,    // raw GC percentages, one per window
-    pub skew_values: Vec<i16>, // raw GC skew × 100, one per window
-    pub stats: GCStats,
-    pub skew_stats: GCSkewStats,
-}
+pub use crate::types::GCContentData;
 
 impl DbWriter {
     /// Store GC percentages at the configured GC-content window size.

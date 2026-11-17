@@ -42,7 +42,9 @@ impl ContigAccumulator {
             time_on,
         }
     }
-    pub(crate) fn primary_count(&self) -> u64 { self.primary_count }
+    pub(crate) fn primary_count(&self) -> u64 {
+        self.primary_count
+    }
 
     pub(crate) fn consume_record(
         &mut self,
@@ -93,135 +95,21 @@ impl ContigAccumulator {
             }
         }
 
-        // Compute template length and proper_pair
-        // BAM proper pair flag is unreliable (mapper-dependent), so recompute for all short-paired reads
-        let (template_length, is_proper_pair, is_non_inward) = if seq_type.is_short_paired() {
-            let pos1 = record.pos() as usize;
-            let pos2 = record.mpos() as usize;
+        let (template_length, is_proper_pair, is_non_inward) =
+            pair_geometry(record, seq_type, circular, ref_length);
 
-            let (corrected_tlen, corrected_proper) = if circular {
-                // Circular: shortest path around the genome using actual (non-duplicated) length
-                let p1 = pos1 % ref_length;
-                let p2 = pos2 % ref_length;
-                let direct = (p1 as i32 - p2 as i32).abs();
-                let wrapped = ref_length as i32 - direct;
-                let tlen = direct.min(wrapped);
+        track_junction_read(arrays, record, alignment_end, circular, ref_length);
 
-                let same_ref = record.tid() == record.mtid();
-                let opposite_strands = record.is_reverse() != record.is_mate_reverse();
-                let reasonable = tlen > 0 && tlen < MAX_REASONABLE_INSERT_SIZE;
-                (tlen, same_ref && opposite_strands && reasonable)
-            } else {
-                // Linear: use absolute insert size, recompute proper pair
-                let tlen = record.insert_size().abs() as i32;
-                let same_ref = record.tid() == record.mtid();
-                let opposite_strands = record.is_reverse() != record.is_mate_reverse();
-                let reasonable = tlen > 0 && tlen < MAX_REASONABLE_INSERT_SIZE;
-                (tlen, same_ref && opposite_strands && reasonable)
-            };
-
-            let non_inward =
-                record.tid() == record.mtid() && !record.is_mate_unmapped() && !corrected_proper;
-
-            (corrected_tlen, corrected_proper, non_inward)
-        } else {
-            (
-                record.insert_size().abs() as i32,
-                record.is_proper_pair(),
-                false,
-            )
-        };
-
-        // Track circularising reads (primary alignments only, circular mode only)
-        // Origin-crossing reads: alignment end exceeds contig length
-        let _is_circularising_read =
-            if circular && !record.is_secondary() && !record.is_supplementary() {
-                let raw_start = record.pos() as usize;
-                let raw_end = alignment_end as usize;
-
-                if raw_end > ref_length {
-                    arrays.circularising_reads_count += 1;
-                    // Gate: confirm circularity if ≥20bp mapped on both sides
-                    let left_overlap = ref_length - raw_start;
-                    let right_overlap = raw_end - ref_length;
-                    if left_overlap >= 20 && right_overlap >= 20 {
-                        arrays.circularising_confirmed = true;
-                    }
-                    arrays
-                        .circularising_min_overlaps
-                        .push(left_overlap.min(right_overlap));
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-        // Track circularising inserts & contig-end anomalies (primary paired-end only)
-        // Skip reads already counted as circularising reads to avoid double-counting
-        if seq_type.is_short_paired() && !record.is_secondary() && !record.is_supplementary() {
-            // Detect reads near contig ends for circularisation analysis
-            let pos = record.pos() as usize;
-            let near_left = pos < NEAR_CONTIG_END_DISTANCE;
-            let near_right = pos >= ref_length.saturating_sub(NEAR_CONTIG_END_DISTANCE);
-
-            if near_left || near_right {
-                // Circularising inserts: read1 near one end, mate near opposite end
-                if record.is_first_in_template() {
-                    if circular {
-                        // In SAM-spec circular mode, both mates have POS < LN.
-                        // Junction-spanning pairs have one mate near each end.
-                        let mpos = record.mpos() as usize;
-                        let mate_near_left = mpos < NEAR_CONTIG_END_DISTANCE;
-                        let mate_near_right =
-                            mpos >= ref_length.saturating_sub(NEAR_CONTIG_END_DISTANCE);
-                        if (near_left && mate_near_right) || (near_right && mate_near_left) {
-                            let bam_proper = record.is_proper_pair();
-                            let bam_non_inward = !record.is_proper_pair()
-                                && record.tid() == record.mtid()
-                                && !record.is_mate_unmapped();
-                            if bam_proper || bam_non_inward {
-                                arrays.circularising_inserts_count += 1;
-                                arrays.circularising_insert_sizes.push(template_length);
-                            }
-                        }
-                    } else if is_non_inward {
-                        // Linear mode: non-inward pairs with mate on opposite end
-                        let mpos = record.mpos() as usize;
-                        let mate_near_left = mpos < NEAR_CONTIG_END_DISTANCE;
-                        let mate_near_right =
-                            mpos >= ref_length.saturating_sub(NEAR_CONTIG_END_DISTANCE);
-                        if (near_left && mate_near_right) || (near_right && mate_near_left) {
-                            arrays.circularising_inserts_count += 1;
-                            // Use wrapped distance: these pairs span the contig boundary,
-                            // so the true insert size is ref_length - raw_tlen
-                            let wrapped_tlen = ref_length as i32 - template_length;
-                            arrays.circularising_insert_sizes.push(wrapped_tlen.abs());
-                        }
-                    }
-                }
-
-                // Unmapped mate with orientation suggesting mate beyond contig end
-                // Forward on right end → mate expected further right → beyond right end
-                // Reverse on left end  → mate expected further left  → beyond left end
-                if record.is_mate_unmapped() {
-                    if (near_right && !record.is_reverse()) || (near_left && record.is_reverse()) {
-                        arrays.contig_end_unmapped_mates += 1;
-                    }
-                }
-
-                // Mate on another contig near contig ends
-                if record.tid() != record.mtid() && !record.is_mate_unmapped() {
-                    arrays.contig_end_mates_mapped_on_another_contig += 1;
-                }
-            }
-
-            // Collect all proper-pair insert sizes for overall mean/median baseline
-            if record.is_first_in_template() && template_length > 0 && is_proper_pair {
-                arrays.all_proper_insert_sizes.push(template_length);
-            }
-        }
+        track_paired_topology(
+            arrays,
+            record,
+            seq_type,
+            circular,
+            ref_length,
+            template_length,
+            is_proper_pair,
+            is_non_inward,
+        );
 
         let t_pr = if time_on {
             Some(std::time::Instant::now())
@@ -310,6 +198,162 @@ impl ContigAccumulator {
         }
 
         Some((arrays, coverage_pct, primary_count))
+    }
+}
+
+/// Mapper-independent pair geometry; circular mode uses the original contig length.
+#[inline]
+fn pair_geometry(
+    record: &bam::Record,
+    seq_type: SequencingType,
+    circular: bool,
+    ref_length: usize,
+) -> (i32, bool, bool) {
+    if seq_type.is_short_paired() {
+        let pos1 = record.pos() as usize;
+        let pos2 = record.mpos() as usize;
+
+        let (corrected_tlen, corrected_proper) = if circular {
+            // Circular: shortest path around the genome using actual (non-duplicated) length
+            let p1 = pos1 % ref_length;
+            let p2 = pos2 % ref_length;
+            let direct = (p1 as i32 - p2 as i32).abs();
+            let wrapped = ref_length as i32 - direct;
+            let tlen = direct.min(wrapped);
+
+            let same_ref = record.tid() == record.mtid();
+            let opposite_strands = record.is_reverse() != record.is_mate_reverse();
+            let reasonable = tlen > 0 && tlen < MAX_REASONABLE_INSERT_SIZE;
+            (tlen, same_ref && opposite_strands && reasonable)
+        } else {
+            // Linear: use absolute insert size, recompute proper pair
+            let tlen = record.insert_size().abs() as i32;
+            let same_ref = record.tid() == record.mtid();
+            let opposite_strands = record.is_reverse() != record.is_mate_reverse();
+            let reasonable = tlen > 0 && tlen < MAX_REASONABLE_INSERT_SIZE;
+            (tlen, same_ref && opposite_strands && reasonable)
+        };
+
+        let non_inward =
+            record.tid() == record.mtid() && !record.is_mate_unmapped() && !corrected_proper;
+
+        (corrected_tlen, corrected_proper, non_inward)
+    } else {
+        (
+            record.insert_size().abs() as i32,
+            record.is_proper_pair(),
+            false,
+        )
+    }
+}
+
+/// Record primary origin-crossing evidence before paired-end bookkeeping.
+#[inline]
+fn track_junction_read(
+    arrays: &mut FeatureArrays,
+    record: &bam::Record,
+    alignment_end: i64,
+    circular: bool,
+    ref_length: usize,
+) -> bool {
+    if circular && !record.is_secondary() && !record.is_supplementary() {
+        let raw_start = record.pos() as usize;
+        let raw_end = alignment_end as usize;
+
+        if raw_end > ref_length {
+            arrays.circularising_reads_count += 1;
+            // Gate: confirm circularity if ≥20bp mapped on both sides
+            let left_overlap = ref_length - raw_start;
+            let right_overlap = raw_end - ref_length;
+            if left_overlap >= 20 && right_overlap >= 20 {
+                arrays.circularising_confirmed = true;
+            }
+            arrays
+                .circularising_min_overlaps
+                .push(left_overlap.min(right_overlap));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Paired insert and mate evidence is independent of the crossing-read counter.
+#[inline]
+fn track_paired_topology(
+    arrays: &mut FeatureArrays,
+    record: &bam::Record,
+    seq_type: SequencingType,
+    circular: bool,
+    ref_length: usize,
+    template_length: i32,
+    is_proper_pair: bool,
+    is_non_inward: bool,
+) {
+    // Track circularising inserts & contig-end anomalies (primary paired-end only)
+    if seq_type.is_short_paired() && !record.is_secondary() && !record.is_supplementary() {
+        // Detect reads near contig ends for circularisation analysis
+        let pos = record.pos() as usize;
+        let near_left = pos < NEAR_CONTIG_END_DISTANCE;
+        let near_right = pos >= ref_length.saturating_sub(NEAR_CONTIG_END_DISTANCE);
+
+        if near_left || near_right {
+            // Circularising inserts: read1 near one end, mate near opposite end
+            if record.is_first_in_template() {
+                if circular {
+                    // In SAM-spec circular mode, both mates have POS < LN.
+                    // Junction-spanning pairs have one mate near each end.
+                    let mpos = record.mpos() as usize;
+                    let mate_near_left = mpos < NEAR_CONTIG_END_DISTANCE;
+                    let mate_near_right =
+                        mpos >= ref_length.saturating_sub(NEAR_CONTIG_END_DISTANCE);
+                    if (near_left && mate_near_right) || (near_right && mate_near_left) {
+                        let bam_proper = record.is_proper_pair();
+                        let bam_non_inward = !record.is_proper_pair()
+                            && record.tid() == record.mtid()
+                            && !record.is_mate_unmapped();
+                        if bam_proper || bam_non_inward {
+                            arrays.circularising_inserts_count += 1;
+                            arrays.circularising_insert_sizes.push(template_length);
+                        }
+                    }
+                } else if is_non_inward {
+                    // Linear mode: non-inward pairs with mate on opposite end
+                    let mpos = record.mpos() as usize;
+                    let mate_near_left = mpos < NEAR_CONTIG_END_DISTANCE;
+                    let mate_near_right =
+                        mpos >= ref_length.saturating_sub(NEAR_CONTIG_END_DISTANCE);
+                    if (near_left && mate_near_right) || (near_right && mate_near_left) {
+                        arrays.circularising_inserts_count += 1;
+                        // Use wrapped distance: these pairs span the contig boundary,
+                        // so the true insert size is ref_length - raw_tlen
+                        let wrapped_tlen = ref_length as i32 - template_length;
+                        arrays.circularising_insert_sizes.push(wrapped_tlen.abs());
+                    }
+                }
+            }
+
+            // Unmapped mate with orientation suggesting mate beyond contig end
+            // Forward on right end → mate expected further right → beyond right end
+            // Reverse on left end  → mate expected further left  → beyond left end
+            if record.is_mate_unmapped() {
+                if (near_right && !record.is_reverse()) || (near_left && record.is_reverse()) {
+                    arrays.contig_end_unmapped_mates += 1;
+                }
+            }
+
+            // Mate on another contig near contig ends
+            if record.tid() != record.mtid() && !record.is_mate_unmapped() {
+                arrays.contig_end_mates_mapped_on_another_contig += 1;
+            }
+        }
+
+        // Collect all proper-pair insert sizes for overall mean/median baseline
+        if record.is_first_in_template() && template_length > 0 && is_proper_pair {
+            arrays.all_proper_insert_sizes.push(template_length);
+        }
     }
 }
 

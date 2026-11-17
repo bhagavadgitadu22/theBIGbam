@@ -3,7 +3,7 @@
 use super::diagnostics::get_rss_mb;
 use super::inputs::{extract_contigs_from_bams, merge_sequences_from_fasta};
 use super::{MagInput, ProcessConfig, ViewMode};
-use crate::annotation_import::SequenceStore;
+use crate::reference_sequences::SequenceStore;
 use crate::db::DbWriter;
 use crate::parser::{compute_annotation_sequences, parse_annotations};
 use crate::types::{ContigInfo, FeatureAnnotation};

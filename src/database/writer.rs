@@ -36,7 +36,6 @@ mod lifecycle;
 mod metadata;
 mod repeats;
 
-pub use gc::GCContentData;
 pub use repeats::{parse_autoblast_file, RepeatsData};
 
 #[cfg(test)]
@@ -471,14 +470,14 @@ impl DbWriter {
     /// per-position data (see `mag_blob::compute_mag_coverage_stats_from_raw`).
     pub fn write_mag_coverage(
         &self, conn: &Connection, mag_id: i64, sample_id: i64,
-        s: &crate::mag_blob::MagCoverageStats,
+        s: &crate::types::MagCoverageStats,
     ) -> Result<()> {
         metrics::write_mag_coverage(conn, mag_id, sample_id, s)
     }
 
     pub(crate) fn write_mag_coverages(
         &self, conn: &Connection, sample_id: i64,
-        results: &[(String, i64, crate::mag_blob::MagCoverageStats)],
+        results: &[(String, i64, crate::types::MagCoverageStats)],
     ) -> Result<()> {
         metrics::write_mag_coverages(conn, sample_id, results)
     }

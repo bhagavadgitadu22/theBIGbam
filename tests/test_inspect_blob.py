@@ -25,7 +25,7 @@ def test_contig_inspection_selects_blob_encoding_and_preserves_mag_coordinates(m
     monkeypatch.setattr(inspect_blob, "get_gc_window_size", lambda *_: 1 if sparse else 500)
     def wrong_decoder(*_):
         pytest.fail("Selected the wrong decoder for the blob encoding")
-    def correct_decoder(rows, divisor, chunk_size):
+    def correct_decoder(rows, divisor, chunk_size, total_values=None):
         assert rows == [(0, b"chunk")]
         assert divisor == scale
         return {"x": np.array([0, 1]), "y": np.array([10000, 9900]) / divisor}
