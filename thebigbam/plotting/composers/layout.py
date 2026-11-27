@@ -6,6 +6,8 @@ import time
 
 from bokeh.layouts import gridplot
 
+from ..downloads.svg_export import svg_export_tool
+
 
 def assemble_grid(
     plots,
@@ -46,6 +48,7 @@ def assemble_grid(
                     legend.visible = False
     started = time.perf_counter()
     grid = gridplot(rows, merge_tools=True, sizing_mode="stretch_width")
+    grid.toolbar.tools.append(svg_export_tool([cells[-1] for cells in rows]))
     if has_scrollbars:
         scrollbar_width = max(plot[1].width for plot in figures if isinstance(plot, tuple))
         grid.cols = [f"{scrollbar_width}px", "minmax(0, 1fr)"]

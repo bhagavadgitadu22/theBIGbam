@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
-from bokeh.models import Range1d
+from bokeh.models import CustomAction, Range1d, SaveTool, Spacer
 from bokeh.plotting import figure
 
 from thebigbam.plotting.composers.layout import assemble_grid
@@ -14,6 +14,18 @@ def test_grid_assembly_filters_missing_optional_tracks():
     assert plot in grid.references()
     with pytest.raises(ValueError, match="nothing"):
         assemble_grid([None], empty_message="nothing")
+
+
+def test_grid_toolbar_exports_only_plot_tracks():
+    coverage, reads = figure(), figure()
+    grid = assemble_grid([coverage, (reads, Spacer(width=15))])
+
+    action = grid.toolbar.select_one({"type": CustomAction})
+    assert action.description == "Download editable SVG"
+    assert action.icon == "arrow_down_to_bar"
+    assert action.callback.args["plots"] == [coverage, reads]
+    assert list(grid.select({"type": SaveTool}))
+    assert coverage.output_backend == reads.output_backend == "canvas"
 
 
 def test_subplot_titles_setting_hides_feature_legends():

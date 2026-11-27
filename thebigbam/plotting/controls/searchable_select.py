@@ -121,13 +121,8 @@ class SearchableSelect(JSComponent):
         select.setAttribute('placeholder', model.placeholder);
         container.appendChild(select);
 
-        let allOptions = model.options.map(o => ({value: o, text: o}));
-
-        // Seed the pre-set value so it displays correctly
-        const initialOptions = [];
-        if (model.value) {
-            initialOptions.push({value: model.value, text: model.value});
-        }
+        const initialOptions = new Set(model.options);
+        if (model.value) initialOptions.add(model.value);
 
         // When server_search is on, typed queries are sent to Python (via
         // model.search_query) instead of being filtered purely client-side —
@@ -140,10 +135,12 @@ class SearchableSelect(JSComponent):
         queryResults.set(model.search_query || '', model.options.slice());
         const tsConfig = {
             create: model.allow_custom,
+            createOnBlur: true,
+            addPrecedence: true,
             persist: false,
             maxOptions: 100,
             placeholder: model.placeholder,
-            options: allOptions,
+            options: Array.from(initialOptions, value => ({value, text: value})),
             items: model.value ? [model.value] : [],
             onChange: (val) => { model.value = val; },
             // The coloring-rule list is deliberately scrollable. Portalling
@@ -169,9 +166,6 @@ class SearchableSelect(JSComponent):
                 model.search_request = JSON.stringify({nonce: requestSequence, query});
             };
             tsConfig.onType = (query) => {
-                // Substring operators filter by the literal text, whether or
-                // not the user chooses one of the suggested complete values.
-                if (model.allow_custom) model.value = query;
                 if (query.length >= model.min_search_chars) {
                     const cached = queryResults.get(query);
                     if (cached) {
@@ -206,22 +200,27 @@ class SearchableSelect(JSComponent):
         const ts = new TomSelect(select, tsConfig);
         if (model.disabled) ts.disable();
 
+        // Sync literal text before a click on Apply can reach the server.
+        // Tom Select debounces onType, which is used for suggestions only.
+        ts.control_input.addEventListener('input', () => {
+            if (model.allow_custom) model.value = ts.inputValue();
+        });
+
         function replaceOptions(newOptions, includeValue = true) {
             const newSet = new Set(newOptions);
-            // The active value is model state, not part of the bounded search
-            // result window. Keep it renderable without growing model.options
-            // beyond the server's result limit.
-            if (includeValue && model.value) newSet.add(model.value);
+            // In free-text mode model.value may be a draft. Keep selected
+            // items through a refresh without adding the draft as a suggestion.
+            if (model.allow_custom) {
+                ts.items.forEach(value => newSet.add(value));
+            } else if (includeValue && model.value) {
+                newSet.add(model.value);
+            }
             Object.keys(ts.options).forEach((key) => {
                 if (!newSet.has(key)) ts.removeOption(key, true);
             });
-            newOptions.forEach((opt) => {
+            newSet.forEach((opt) => {
                 if (!ts.options.hasOwnProperty(opt)) ts.addOption({value: opt, text: opt});
             });
-            if (includeValue && model.value && !ts.options.hasOwnProperty(model.value)) {
-                ts.addOption({value: model.value, text: model.value});
-            }
-            allOptions = newOptions.map(o => ({value: o, text: o}));
             ts.refreshOptions(false);
         }
 

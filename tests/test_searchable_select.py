@@ -31,7 +31,6 @@ def test_filter_search_contract_is_configurable_and_encoded_in_frontend():
     assert "model.search_nonce" not in widget._esm
     assert "request.nonce !== model.search_result_nonce" in widget._esm
     assert "create: model.allow_custom" in widget._esm
-    assert "if (model.allow_custom) model.value = query" in widget._esm
 
 
 def test_free_text_autocomplete_mode_is_explicit():
@@ -39,6 +38,25 @@ def test_free_text_autocomplete_mode_is_explicit():
 
     assert widget.allow_custom
     assert widget.options == []
+
+
+@pytest.mark.parametrize("server_search", [False, True])
+def test_free_text_is_available_immediately_without_selecting_a_suggestion(server_search):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the autocomplete input handler")
+    result = subprocess.run(
+        [node, str(Path(__file__).with_name("searchable_select_harness.cjs"))],
+        input=json.dumps({
+            "source": SearchableSelect._esm,
+            "free_text": True,
+            "server_search": server_search,
+        }),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_atomic_search_request_keeps_nonce_and_query_together():
