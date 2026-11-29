@@ -3,14 +3,43 @@
 from __future__ import annotations
 
 from bokeh.models import (
+    BasicTicker,
     BoxZoomTool,
     ColumnDataSource,
+    CustomJSTicker,
     HoverTool,
     NumeralTickFormatter,
     Range1d,
     WheelZoomTool,
 )
 from bokeh.plotting import figure
+
+
+def _set_y_axis_ticks(plot):
+    """Choose ticks from the rendered frame height and the current y-range."""
+    ticker = CustomJSTicker(
+        args={"plot": plot, "automatic": BasicTicker(num_minor_ticks=0)},
+        major_code="""
+            const {start, end, cross_loc} = cb_data
+            const span = end - start
+            if (!Number.isFinite(span) || span <= 0)
+                return []
+
+            const height = plot.properties.inner_height.is_unset ? plot.height : plot.inner_height
+            if (height < 60) {
+                // Pick a rounded tick in the upper part of the range, with room above it.
+                const ticks = automatic.get_ticks_no_defaults(
+                    start + 0.60 * span, start + 0.80 * span, cross_loc, 3,
+                ).major
+                return [ticks.at(-1) ?? (start + 0.70 * span)]
+            }
+
+            const count = Math.min(6, Math.floor(height / 30))
+            return automatic.get_ticks_no_defaults(start, end, cross_loc, count).major
+        """,
+    )
+    plot.yaxis.ticker = ticker
+    plot.ygrid.ticker = ticker
 
 
 def _source_data(item):
@@ -147,6 +176,7 @@ class FeatureRenderer:
         plot.y_range.start = min(0, *(value for item in series for value in item["y"] if value is not None))
         if all(item.get("is_relative_scaled", False) for item in series):
             plot.y_range = Range1d(plot.y_range.start, 1)
+        _set_y_axis_ticks(plot)
         plot.ygrid.grid_line_alpha = 0.2
         plot.yaxis.axis_label = None
         plot.outline_line_color = None
