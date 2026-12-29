@@ -592,7 +592,7 @@ impl<'a> SequentialRun<'a> {
             counts.samples_no_coverage,
             counts.mag_drops,
         );
-        let finalization = finalize_database(db_writer, inputs.config, inputs.create_indexes)?;
+        let finalization = finalize_database(db_writer, inputs.config, inputs.create_indexes, counts.failed == 0)?;
         pb.finish_with_message("Done");
         if !is_tty {
             eprintln!("Done ({:.2}s)", start_time.elapsed().as_secs_f64());
@@ -627,6 +627,7 @@ fn finalize_database(
     db_writer: DbWriter,
     config: &ProcessConfig,
     create_indexes: bool,
+    complete: bool,
 ) -> Result<RunFinalization> {
     // Build query indexes
     let index_secs = if create_indexes {
@@ -641,6 +642,7 @@ fn finalize_database(
     if let Some(search) = &config.terminal_repeats {
         search.persist(&db_writer)?;
     }
+    db_writer.drop_empty(config.drop_empty, complete)?;
     let ft = db_writer.finalize()?;
     let finalize_secs = t_finalize.elapsed().as_secs_f64();
     sample_preparation::report_zero_coverage(&ft);

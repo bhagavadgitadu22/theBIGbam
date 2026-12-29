@@ -28,7 +28,7 @@ use std::path::Path;
 ///         - "samples_failed": int
 ///         - "total_time": float (seconds)
 #[pyfunction]
-#[pyo3(signature = (genbank_path, bam_files, output_db, modules, threads, sequencing_type=None, min_aligned_fraction=50.0, min_coverage_depth=0.0, bar_ratio=10.0, create_indexes=true, assembly_path="", extend_db="", min_occurrences=2, enable_timing=false, view="contig", mag_manifest=vec![], variation_percentage=0.0, blast="none", command_line=""))]
+#[pyo3(signature = (genbank_path, bam_files, output_db, modules, threads, sequencing_type=None, min_aligned_fraction=50.0, min_coverage_depth=0.0, bar_ratio=10.0, create_indexes=true, assembly_path="", extend_db="", min_occurrences=2, enable_timing=false, view="contig", mag_manifest=vec![], variation_percentage=0.0, blast="none", command_line="", drop_empty_references=false, drop_empty_samples=false))]
 fn process_all_samples<'py>(
     py: Python<'py>,
     genbank_path: &str,
@@ -50,6 +50,8 @@ fn process_all_samples<'py>(
     variation_percentage: f64,
     blast: &str,
     command_line: &str,
+    drop_empty_references: bool,
+    drop_empty_samples: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     use crate::gc_content::GCParams;
     use crate::processing::{run_all_samples, MagInput, ProcessConfig, ViewMode};
@@ -102,6 +104,10 @@ fn process_all_samples<'py>(
         sample_name: String::new(),
         primary_reads_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         terminal_repeats: None,
+        drop_empty: crate::types::DropEmpty {
+            references: drop_empty_references,
+            samples: drop_empty_samples,
+        },
     };
 
     // Convert string paths to PathBuf

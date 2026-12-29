@@ -338,7 +338,7 @@ pub(super) fn print_summary(result: &ProcessResult, output_db: &Path) {
     );
     if result.samples_no_coverage > 0 {
         eprintln!(
-            "  Samples with no retained coverage: {} (recorded in DB after filtering)",
+            "  Samples with no retained coverage: {}",
             result.samples_no_coverage
         );
     }

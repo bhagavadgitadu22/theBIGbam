@@ -21,6 +21,12 @@ use std::collections::HashMap;
 // Sequencing Types
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DropEmpty {
+    pub references: bool,
+    pub samples: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FastqStats {
     pub reads: i64,

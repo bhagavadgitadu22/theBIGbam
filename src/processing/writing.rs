@@ -75,7 +75,7 @@ impl SampleData {
 /// Important sample notice: absence of retained results does not mean reads never mapped.
 pub(super) fn report_empty_sample(name: &str, indexed_reads: u64, mag_mode: bool, min_af: f64, min_cov: f64) {
     let unit = if mag_mode { "MAG" } else { "contig" };
-    eprintln!("INFO: Sample '{}': {} mapped alignments in BAM index; no {} coverage results retained (min_aligned_fraction={:.1}%, min_coverage_depth={:.1}). Sample recorded in DB. Check coverage thresholds and reference names/MAG membership.", name, indexed_reads, unit, min_af, min_cov);
+    eprintln!("INFO: Sample '{}': {} mapped alignments in BAM index; no {} coverage results retained (min_aligned_fraction={:.1}%, min_coverage_depth={:.1}). Check coverage thresholds and reference names/MAG membership.", name, indexed_reads, unit, min_af, min_cov);
 }
 
 /// Borrowed sample metadata, separate from potentially large result vectors.

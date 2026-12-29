@@ -29,7 +29,7 @@ pub(crate) fn create_views(
 /// Delete Variable entries for features that don't have data in Feature_blob.
 pub(crate) fn cleanup_unused_variables(conn: &Connection) -> Result<()> {
     // Get all variable names and their table names
-    let mut stmt = conn.prepare("SELECT Variable_name, Feature_table_name FROM Variable")?;
+    let mut stmt = conn.prepare("SELECT Variable_name, Feature_table_name FROM Variable WHERE Module <> 'Custom'")?;
     let rows: Vec<(String, String)> = stmt
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

@@ -128,7 +128,7 @@ pub(super) fn report_filtering(
 ) {
     if samples_no_coverage > 0 {
         eprintln!(
-            "{} samples recorded with no coverage results retained after filtering",
+            "{} samples with no coverage results retained after filtering",
             samples_no_coverage
         );
     }

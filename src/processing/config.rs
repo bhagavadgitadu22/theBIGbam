@@ -103,6 +103,7 @@ impl BlastMode {
 /// Configuration for processing.
 #[derive(Clone)]
 pub struct ProcessConfig {
+    pub drop_empty: crate::types::DropEmpty,
     pub threads: usize,
     pub min_aligned_fraction: f64,
     pub min_coverage_depth: f64,
@@ -174,6 +175,7 @@ pub(super) fn test_config() -> ProcessConfig {
         blast: BlastMode::None,
         sample_name: String::new(),
         terminal_repeats: None,
+        drop_empty: Default::default(),
         view_mode: ViewMode::Contig,
         mag_manifest: Vec::new(),
         primary_reads_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),

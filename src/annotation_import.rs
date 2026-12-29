@@ -225,6 +225,7 @@ mod tests {
             blast: crate::processing::BlastMode::None,
             sample_name: String::new(),
             primary_reads_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            drop_empty: Default::default(),
             terminal_repeats: None,
             view_mode,
             mag_manifest: Vec::new(),

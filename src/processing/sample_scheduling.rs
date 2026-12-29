@@ -222,6 +222,8 @@ fn writer_settings(inputs: &RunInputs<'_>) -> Settings {
     Settings {
         fatal: FatalSample::default(),
         timing_threads: inputs.config.threads,
+        drop_empty: inputs.config.drop_empty,
+        expected_samples: inputs.bam_files.len(),
         enable_timing_writer: inputs.config.enable_timing,
         terminal_repeats_writer: inputs.config.terminal_repeats.clone(),
         is_mag_mode: inputs.config.view_mode == ViewMode::Mag,

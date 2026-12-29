@@ -13,7 +13,7 @@ except ImportError:
     _rust = None
 
 
-def calculating_all_features_parallel(list_modules, bam_files, output_db, min_aligned_fraction, min_coverage_depth, coverage_percentage, n_sample_cores=None, sequencing_type=None, genbank_path=None, assembly_path=None, extend_db=None, min_occurrences=2, enable_timing=False, view="contig", mag_manifest=None, variation_percentage=0.0, blast="none", command_line=""):
+def calculating_all_features_parallel(list_modules, bam_files, output_db, min_aligned_fraction, min_coverage_depth, coverage_percentage, n_sample_cores=None, sequencing_type=None, genbank_path=None, assembly_path=None, extend_db=None, min_occurrences=2, enable_timing=False, view="contig", mag_manifest=None, variation_percentage=0.0, blast="none", command_line="", drop_empty_references=False, drop_empty_samples=False):
     """Process all BAM files in parallel using Rust bindings."""
     if not HAS_RUST:
         sys.exit("ERROR: Rust bindings (thebigbam_rs) are required but not available. Please install them first.")
@@ -47,6 +47,8 @@ def calculating_all_features_parallel(list_modules, bam_files, output_db, min_al
             variation_percentage=float(variation_percentage),
             blast=blast,
             command_line=command_line,
+            drop_empty_references=drop_empty_references,
+            drop_empty_samples=drop_empty_samples,
         )
     except Exception as e:
         print(f"ERROR: Rust processing failed: {e}", flush=True)
@@ -90,6 +92,10 @@ def add_calculate_args(parser):
     parser.add_argument('--variation_percentage', type=float, default=0, help='Adaptive smoothing for dense features (coverage, MAPQ, etc.): consecutive positions within this %% of each other are collapsed. 0 = disabled (exact base resolution). Good for reducing database size; OK for visualization; slightly lossy for precise analysis. Recommended: 5-10%%.')
     parser.add_argument('--extend', action='store_true', help='Extend an existing database with new samples (and optionally new contigs)')
     parser.add_argument('--blast', choices=['none', 'termini', 'contig', 'mag', 'all'], default='none', help='BLAST scope: none (default; no new searches), termini (Phagetermini candidate end searches), contig (full self-BLAST within each contig in either view; no comparisons between contigs), mag (requires --view mag; repeats and similarities only within each MAG, never between MAGs), all (global all-versus-all across all reference contigs in either view, including different MAGs in MAG view). BLAST is not recommended for large datasets. If BLAST is needed for a large MAG dataset, prefer mag over all to explicitly restrict the scope. Compatible stored evidence is reused; contig/mag/all do not launch candidate terminal searches. --extend defaults to none.')
+    parser.add_argument("--drop-empty-references", action="store_true",
+                        help="Remove contigs (or whole MAGs in MAG view) with no retained coverage across all samples, including existing samples on --extend.")
+    parser.add_argument("--drop-empty-samples", action="store_true",
+                        help="Remove samples with no retained coverage after filtering, including existing samples on --extend.")
     parser.add_argument(
         '--diagnose',
         action='store_true',
@@ -496,6 +502,8 @@ def run_calculate_args(args):
         variation_percentage=args.variation_percentage,
         blast=blast_enabled if is_extending else getattr(args, 'blast', 'none'),
         command_line=' '.join(sys.argv),
+        drop_empty_references=getattr(args, 'drop_empty_references', False),
+        drop_empty_samples=getattr(args, 'drop_empty_samples', False),
     )
 
 

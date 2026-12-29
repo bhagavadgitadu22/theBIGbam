@@ -33,6 +33,7 @@ mod blobs;
 mod gc;
 mod mags;
 mod lifecycle;
+mod drop_empty;
 mod metadata;
 mod repeats;
 

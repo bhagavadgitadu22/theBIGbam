@@ -16,6 +16,8 @@ use std::sync::{mpsc::Receiver, Arc};
 use std::time::{Duration, Instant};
 
 pub(super) struct Settings {
+    pub(super) drop_empty: crate::types::DropEmpty,
+    pub(super) expected_samples: usize,
     pub(super) fatal: FatalSample,
     pub(super) timing_threads: usize,
     pub(super) enable_timing_writer: bool,
@@ -261,6 +263,10 @@ impl SampleWriter {
         if let Some(search) = &self.settings.terminal_repeats_writer {
             search.persist(&self.db_writer)?;
         }
+        self.db_writer.drop_empty(
+            self.settings.drop_empty,
+            self.counts.written_count + self.counts.samples_no_coverage == self.settings.expected_samples,
+        )?;
         let ft = self.db_writer.finalize()?;
         let finalize_secs = t_finalize.elapsed().as_secs_f64();
         let rss_after_finalize = get_rss_mb();

@@ -287,21 +287,11 @@ fn append_new_references(
     // Insert new contigs with IDs continuing from max
     if !new_contigs.is_empty() {
         let mut appender = conn
-            .appender("Contig")
+            .appender_with_columns("Contig", &["Contig_id", "Contig_name", "Contig_length"])
             .context("Failed to create Contig appender")?;
         for (i, contig) in new_contigs.iter().enumerate() {
             let contig_id = max_contig_id + 1 + i as i64;
-            let null_int: Option<i32> = None;
-            appender.append_row(params![
-                contig_id,
-                &contig.name,
-                contig.length as i64,
-                null_int,
-                null_int,
-                null_int,
-                null_int,
-                null_int,
-            ])?;
+            appender.append_row(params![contig_id, &contig.name, contig.length as i64])?;
             contig_name_to_id.insert(contig.name.clone(), contig_id);
         }
         appender

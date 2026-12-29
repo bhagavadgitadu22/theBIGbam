@@ -7,6 +7,8 @@ fn settings() -> Settings {
     Settings {
         fatal: FatalSample::default(),
         timing_threads: 2,
+        drop_empty: Default::default(),
+        expected_samples: 1,
         enable_timing_writer: false,
         terminal_repeats_writer: None,
         is_mag_mode: false,

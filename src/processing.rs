@@ -291,6 +291,7 @@ mod mag_processing_tests {
             phagetermini_config: PhageTerminiConfig::default(), gc_params: GCParams::default(),
             variation_percentage: 0.0, min_occurrences: 2, enable_timing: true,
             blast: BlastMode::None, sample_name: String::new(), primary_reads_seen: Arc::new(AtomicU64::new(0)), terminal_repeats: None, view_mode: ViewMode::Mag,
+            drop_empty: Default::default(),
             mag_manifest: vec![], contig_drops_counter: Arc::new(AtomicUsize::new(0)),
         }
     }
