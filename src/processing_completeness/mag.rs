@@ -58,11 +58,7 @@ pub fn compute_mag_coverage_stats_from_raw(
     let n_f = n_positions as f64;
     let mean_raw = sum_x as f64 / n_f;
     let af_raw = (n_covered as f64 / n_f) * 100.0;
-    let expected_af_raw = if mean_raw > 0.0 {
-        (1.0 - (-0.883 * mean_raw).exp()) * 100.0
-    } else {
-        0.0
-    };
+    let expected_af_raw = crate::types::expected_aligned_fraction(mean_raw);
 
     let mut sorted = mag_values.to_vec();
     sorted.sort_unstable();

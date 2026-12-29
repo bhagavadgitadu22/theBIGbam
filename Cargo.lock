@@ -2449,6 +2449,7 @@ dependencies = [
  "gb-io",
  "indicatif",
  "pyo3",
+ "rand 0.8.5",
  "rayon",
  "rust-htslib",
  "statrs",

@@ -5,12 +5,18 @@ This module provides fixtures for generating test BAM files from FASTQ data.
 BAMs are generated once and cached in the tests/ directory.
 """
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 
 import pytest
+
+# Load the installed extension before plotting tests register fallback stubs.
+# Native export and CDS tests must see the same bindings as the CLI.
+if importlib.util.find_spec("thebigbam_rs") is not None:
+    importlib.import_module("thebigbam_rs")
 
 # Test data directory
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))

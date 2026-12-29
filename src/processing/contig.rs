@@ -15,7 +15,7 @@ pub(super) fn build_presence(
     let (median, trimmed_mean) = arrays.coverage_median_and_trimmed_mean(0.05);
     let coverage_median = median as f32;
     let coverage_trimmed_mean = trimmed_mean as f32;
-    let expected_af = (1.0 - (-0.883 * coverage_mean as f64).exp()) * 100.0;
+    let expected_af = crate::types::expected_aligned_fraction(coverage_mean as f64);
     let coverage_relative_coverage_roughness = if arrays.primary_reads.len() > 1
         && coverage_mean > 0.0
     {

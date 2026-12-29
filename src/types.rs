@@ -217,6 +217,10 @@ pub const COLUMN_SCALES: &[(&str, &str, i32)] = &[
     ("Side_misassembly", "Contig_end_collapse_percentage", 10_000),
 ];
 
+pub(crate) fn expected_aligned_fraction(depth: f64) -> f64 {
+    (1.0 - (-0.883 * depth).exp()) * 100.0
+}
+
 pub fn get_column_scale(table: &str, column: &str) -> f64 {
     COLUMN_SCALES
         .iter()

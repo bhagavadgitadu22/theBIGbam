@@ -20,6 +20,12 @@
 
 mod annotation_import;
 mod reference_sequences;
+#[cfg(any(feature = "python", test))]
+mod rarefaction;
+#[cfg(any(feature = "python", test))]
+mod export;
+#[cfg(feature = "python")]
+mod cds;
 pub mod bam_reader;
 pub mod blob;
 pub mod cigar;

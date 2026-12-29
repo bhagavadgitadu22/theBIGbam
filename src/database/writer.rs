@@ -31,7 +31,7 @@ use crate::types::{feature_name_to_id, ContigInfo, FeatureAnnotation, PackagingD
 
 mod blobs;
 mod gc;
-mod mags;
+pub(crate) mod mags;
 mod lifecycle;
 mod drop_empty;
 mod metadata;

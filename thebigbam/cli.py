@@ -7,6 +7,7 @@ from thebigbam.analysis import (
     mapping_patterns_per_CDS_per_contig_per_sample,
 )
 from thebigbam.database import add_variable, calculating_data, database_getters, export_data, inspect_blob, purge_data
+from thebigbam.database.diagnostics import add_diagnose, stage
 from thebigbam.plotting import start_bokeh_server
 from thebigbam.plotting.benchmark.replay import add_replay_args, run_replay
 from thebigbam.plotting.settings.scenario import ScenarioFormatError, describe_scenario_file
@@ -112,18 +113,22 @@ def build_argparser():
     add_contig_annotations.add_add_contig_annotations_args(sp)
 
     sp = sub.add_parser('add-variable', help=SCRIPTS['add-variable'])
+    add_diagnose(sp)
     add_variable.add_add_variable_args(sp)
 
     # removing data from the db
     sp = sub.add_parser('remove-sample', help=SCRIPTS['remove-sample'])
+    add_diagnose(sp)
     sp.add_argument('-d', '--db', required=True)
     sp.add_argument('--name', required=True, help='Name of the sample to remove')
 
     sp = sub.add_parser('remove-contig', help=SCRIPTS['remove-contig'])
+    add_diagnose(sp)
     sp.add_argument('-d', '--db', required=True)
     sp.add_argument('--name', required=True, help='Name of the contig to remove')
 
     sp = sub.add_parser('remove-mag', help=SCRIPTS['remove-mag'])
+    add_diagnose(sp)
     sp.add_argument('-d', '--db', required=True)
     sp.add_argument('--name', required=True, help='Name of the MAG to remove')
 
@@ -144,12 +149,15 @@ def build_argparser():
 
     # database inspection
     sp = sub.add_parser('list-samples', help=SCRIPTS['list-samples'])
+    add_diagnose(sp)
     sp.add_argument('-d', '--db', required=True)
 
     sp = sub.add_parser('list-contigs', help=SCRIPTS['list-contigs'])
+    add_diagnose(sp)
     sp.add_argument('-d', '--db', required=True)
 
     sp = sub.add_parser('list-mags', help=SCRIPTS['list-mags'])
+    add_diagnose(sp)
     sp.add_argument('-d', '--db', required=True)
 
     sp = sub.add_parser('list-sample-metadata', help=SCRIPTS['list-sample-metadata'])
@@ -167,6 +175,7 @@ def build_argparser():
 
     # inspect command
     sp = sub.add_parser('inspect', help=SCRIPTS['inspect'])
+    add_diagnose(sp)
     inspect_blob.add_inspect_args(sp)
 
     # purge command
@@ -180,6 +189,7 @@ def build_argparser():
         asp = analysis_sub.add_parser(name, help=desc,
                                       description=getattr(module, 'DESCRIPTION', desc),
                                       formatter_class=argparse.RawDescriptionHelpFormatter)
+        add_diagnose(asp)
         module.add_args(asp)
 
     # Developer utilities intentionally appear last in top-level help.
@@ -196,6 +206,11 @@ def main(argv=None):
     parser = build_argparser()
     args = parser.parse_args(argv)
 
+    with stage(getattr(args, "diagnose", False) and args.cmd != "purge-mapping-data", "Total"):
+        return _dispatch(args)
+
+
+def _dispatch(args):
     # Dispatch to module run functions (shared-args approach)
     if args.cmd == 'mapping-per-sample':
         try:
@@ -279,7 +294,7 @@ def main(argv=None):
     if args.cmd == 'remove-sample':
         try:
 
-            database_getters.remove_sample(args.db, args.name)
+            database_getters.remove_sample(args.db, args.name, args.diagnose)
             return 0
         except Exception as e:
             print(f"Error removing sample: {e}", flush=True)
@@ -288,7 +303,7 @@ def main(argv=None):
     if args.cmd == 'remove-contig':
         try:
 
-            database_getters.remove_contig(args.db, args.name)
+            database_getters.remove_contig(args.db, args.name, args.diagnose)
             return 0
         except Exception as e:
             print(f"Error removing contig: {e}", flush=True)
@@ -297,7 +312,7 @@ def main(argv=None):
     if args.cmd == 'remove-mag':
         try:
 
-            database_getters.remove_mag(args.db, args.name)
+            database_getters.remove_mag(args.db, args.name, args.diagnose)
             return 0
         except Exception as e:
             print(f"Error removing MAG: {e}", flush=True)

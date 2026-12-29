@@ -354,3 +354,17 @@ impl<'conn, 'lengths> HitBatchWriter<'conn, 'lengths> {
         Ok(())
     }
 }
+
+#[cfg(feature = "python")]
+pub(crate) fn encode_query_hits(length: i32, hits: Hits) -> Result<Vec<(i16, EncodedBlob)>> {
+    let features = HitFeatures::new(false)?;
+    let lengths = HashMap::from([(0, length)]);
+    Ok(
+        match HitEncoding::new(features, &lengths).encode((0, hits))? {
+            Some((_, count, identity)) => {
+                vec![(features.count_id, count), (features.identity_id, identity)]
+            }
+            None => Vec::new(),
+        },
+    )
+}

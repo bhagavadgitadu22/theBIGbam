@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::{DbWriter, RepeatsData};
 
-mod hits;
+pub(crate) mod hits;
 
 impl DbWriter {
     /// Persist a bounded directed BLAST batch in one transaction. Exact repeated

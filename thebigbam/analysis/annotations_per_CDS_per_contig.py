@@ -17,7 +17,6 @@ import sys
 from collections import defaultdict
 
 import duckdb
-import numpy as np
 
 from thebigbam.database.blob_decoder import (
     decode_raw_chunks,
@@ -26,6 +25,7 @@ from thebigbam.database.blob_decoder import (
     get_chunk_size,
     get_gc_window_size,
 )
+from thebigbam.database.diagnostics import stage
 
 FIXED_COLUMNS = [
     "contig_name",
@@ -47,22 +47,21 @@ def _prefetch_batch_gc(conn, contig_id_batch, gc_feature_id):
     if gc_feature_id is None:
         return {}, {}
 
-    placeholders = ",".join("?" * len(contig_id_batch))
-    params = list(contig_id_batch) + [gc_feature_id]
+    params = [contig_id_batch, gc_feature_id]
 
     zoom_by_contig = {}
     for row in conn.execute(
-        f"SELECT Contig_id, Zoom_data FROM Contig_blob "
-        f"WHERE Contig_id IN ({placeholders}) AND Feature_id=?",
+        "SELECT Contig_id FROM Contig_blob "
+        "WHERE Contig_id IN (SELECT unnest(?)) AND Feature_id=?",
         params,
     ).fetchall():
-        zoom_by_contig[row[0]] = bytes(row[1])
+        zoom_by_contig[row[0]] = True
 
     chunks_by_contig = defaultdict(list)
     for row in conn.execute(
-        f"SELECT Contig_id, Chunk_idx, Data FROM Contig_blob_chunk "
-        f"WHERE Contig_id IN ({placeholders}) AND Feature_id=? "
-        f"ORDER BY Contig_id, Chunk_idx",
+        "SELECT Contig_id, Chunk_idx, Data FROM Contig_blob_chunk "
+        "WHERE Contig_id IN (SELECT unnest(?)) AND Feature_id=? "
+        "ORDER BY Contig_id, Chunk_idx",
         params,
     ).fetchall():
         chunks_by_contig[row[0]].append((row[1], row[2]))
@@ -70,22 +69,16 @@ def _prefetch_batch_gc(conn, contig_id_batch, gc_feature_id):
     return zoom_by_contig, chunks_by_contig
 
 
-def _decode_gc_array(contig_id, contig_length, zoom_by_contig, chunks_by_contig,
-                     scale_div, chunk_sz, window_size):
-    """Decode GC content array for one contig from prefetched data."""
-    zoom_blob = zoom_by_contig.get(contig_id)
-    chunk_rows = chunks_by_contig.get(contig_id)
-    if zoom_blob is None or not chunk_rows:
-        return None
+def _gene_gc(contig_id, length, genes, zoom, chunks, scale, chunk_size, window):
+    from thebigbam_rs import cds_gc_means
 
-    data = decode_raw_chunks(chunk_rows, scale_div, chunk_sz, total_values=(contig_length + window_size - 1) // window_size)
-
-    arr = np.full(contig_length, np.nan, dtype=np.float64)
-    for i in range(len(data["x"])):
-        start = int(data["x"][i]) * window_size
-        end = min(start + window_size, contig_length)
-        arr[start:end] = data["y"][i]
-    return arr
+    if contig_id not in zoom or not chunks.get(contig_id):
+        return [None] * len(genes)
+    data = decode_raw_chunks(chunks[contig_id], scale, chunk_size,
+                             total_values=(length + window - 1) // window)
+    means = cds_gc_means([(start - 1, min(end, length)) for _, start, end, *_ in genes],
+                         data["x"].tolist(), data["y"].tolist(), window)
+    return [None if x is None else round(x, 1) for x in means]
 
 
 DESCRIPTION = """\
@@ -181,73 +174,66 @@ def run(args):
         for batch_start in range(0, total_contigs, CONTIG_BATCH_SIZE):
             batch = contigs_with_cds[batch_start:batch_start + CONTIG_BATCH_SIZE]
             batch_ids = [r[0] for r in batch]
-            placeholders = ",".join("?" * len(batch_ids))
 
-            batch_cds = conn.execute(
-                f"""
-                SELECT ca.Contig_id, ca.Annotation_id, ca."Start", ca."End",
-                       ca.Strand, ca.Main_isoform
-                FROM Contig_annotation_core ca
-                WHERE ca.Contig_id IN ({placeholders}) AND ca."Type" = 'CDS'
-                ORDER BY ca.Contig_id, ca."Start"
-                """,
-                batch_ids,
-            ).fetchall()
 
-            ann_ids = [r[1] for r in batch_cds]
-            quals = defaultdict(dict)
-            if ann_ids:
-                ann_ph = ",".join("?" * len(ann_ids))
-                for ann_id, key, value in conn.execute(
-                    f"""
-                    SELECT aq.Annotation_id, aq."Key", aq."Value"
-                    FROM Annotation_qualifier aq
-                    WHERE aq.Annotation_id IN ({ann_ph})
+            with stage(getattr(args, "diagnose", False), f"CDS annotations for {len(batch)} contigs"):
+                batch_cds = conn.execute(
+                    """
+                    SELECT ca.Contig_id, ca.Annotation_id, ca."Start", ca."End",
+                           ca.Strand, ca.Main_isoform
+                    FROM Contig_annotation_core ca
+                    WHERE ca.Contig_id IN (SELECT unnest(?)) AND ca."Type" = 'CDS'
+                    ORDER BY ca.Contig_id, ca."Start"
                     """,
-                    ann_ids,
-                ).fetchall():
-                    if key in quals[ann_id]:
-                        quals[ann_id][key] = quals[ann_id][key] + "^" + value
-                    else:
-                        quals[ann_id][key] = value
+                    [batch_ids],
+                ).fetchall()
 
-            gc_zoom, gc_chunks = _prefetch_batch_gc(conn, batch_ids, gc_feature_id)
+                ann_ids = [r[1] for r in batch_cds]
+                quals = defaultdict(dict)
+                if ann_ids:
+                    for ann_id, key, value in conn.execute(
+                        """
+                        SELECT aq.Annotation_id, aq."Key", aq."Value"
+                        FROM Annotation_qualifier aq
+                        WHERE aq.Annotation_id IN (SELECT unnest(?))
+                        """,
+                        [ann_ids],
+                    ).fetchall():
+                        if key in quals[ann_id]:
+                            quals[ann_id][key] = quals[ann_id][key] + "^" + value
+                        else:
+                            quals[ann_id][key] = value
 
-            cds_by_contig = defaultdict(list)
-            for row in batch_cds:
-                cds_by_contig[row[0]].append(row[1:])
+                gc_zoom, gc_chunks = _prefetch_batch_gc(conn, batch_ids, gc_feature_id)
 
-            for contig_id, contig_name, contig_length, contig_gc in batch:
-                contig_cds = cds_by_contig.get(contig_id)
-                if not contig_cds:
-                    continue
+                cds_by_contig = defaultdict(list)
+                for row in batch_cds:
+                    cds_by_contig[row[0]].append(row[1:])
 
-                gc_arr = _decode_gc_array(contig_id, contig_length, gc_zoom, gc_chunks,
-                                         gc_scale_div, gc_chunk_sz, gc_window_sz)
-                mag_name = contig_to_mag.get(contig_name, "") if mag_mode else None
+                for contig_id, contig_name, contig_length, contig_gc in batch:
+                    contig_cds = cds_by_contig.get(contig_id)
+                    if not contig_cds:
+                        continue
 
-                for gene_idx, (ann_id, start, end, strand, main_isoform) in enumerate(contig_cds, start=1):
-                    gene_length = end - start + 1
-                    gene_name = f"{contig_name}_tbb_{gene_idx}"
+                    means = _gene_gc(contig_id, contig_length, contig_cds, gc_zoom, gc_chunks,
+                                             gc_scale_div, gc_chunk_sz, gc_window_sz)
+                    mag_name = contig_to_mag.get(contig_name, "") if mag_mode else None
 
-                    gene_gc = None
-                    if gc_arr is not None:
-                        s0 = start - 1
-                        e0 = end
-                        gene_slice = gc_arr[s0:e0]
-                        valid = ~np.isnan(gene_slice)
-                        if np.any(valid):
-                            gene_gc = round(float(np.mean(gene_slice[valid])), 1)
+                    for gene_idx, (ann_id, start, end, strand, main_isoform) in enumerate(contig_cds, start=1):
+                        gene_length = end - start + 1
+                        gene_name = f"{contig_name}_tbb_{gene_idx}"
 
-                    fixed = [contig_name, gene_name, start, end, gene_length,
-                             strand, main_isoform, contig_gc, gene_gc]
-                    if mag_mode:
-                        fixed = [mag_name] + fixed
-                    dynamic = [quals[ann_id].get(key, "") for key in qualifier_keys]
+                        gene_gc = means[gene_idx - 1]
 
-                    writer.writerow(fixed + dynamic)
+                        fixed = [contig_name, gene_name, start, end, gene_length,
+                                 strand, main_isoform, contig_gc, gene_gc]
+                        if mag_mode:
+                            fixed = [mag_name] + fixed
+                        dynamic = [quals[ann_id].get(key, "") for key in qualifier_keys]
 
-                total_cds += len(contig_cds)
+                        writer.writerow(fixed + dynamic)
+
+                    total_cds += len(contig_cds)
 
             processed = min(batch_start + CONTIG_BATCH_SIZE, total_contigs)
             print(f"  Processed {processed}/{total_contigs} contigs ({total_cds} CDS)...", file=sys.stderr, flush=True)

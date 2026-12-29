@@ -192,7 +192,7 @@ def _map_and_count(mapper_cmd, paths, view_cmd, sort_cmd, stream):
 
 
 def _inject_bam_headers(bam_path: Path, circular: bool, threads: int, command_line: str,
-                        totals: tuple[int, int, int]) -> None:
+                        totals: Optional[tuple[int, int, int]] = None) -> None:
     """Inject @PG and @CO headers into a BAM file using samtools reheader."""
     version = _get_version()
 
@@ -203,34 +203,32 @@ def _inject_bam_headers(bam_path: Path, circular: bool, threads: int, command_li
     )
     header_lines = result.stdout.rstrip("\n").split("\n")
 
-    # Append @PG and @CO lines
-    pg_line = f"@PG\tID:theBIGbam\tPN:theBIGbam\tVN:{version}\tCL:{command_line}"
-    circular_str = "true" if circular else "false"
-    co_line = f"@CO\ttheBIGbam:circular={circular_str}"
-
-    header_lines.append(pg_line)
-    header_lines.append(co_line)
-    reads, bases, pairs = totals
-    header_lines.append(f"@CO\ttheBIGbam:fastq={reads},{bases},{pairs}")
+    # Reformatting an existing BAM must preserve the original library totals
+    # and circularity. Use a unique program ID across repeated formatting.
+    ids = {field[3:] for line in header_lines if line.startswith("@PG\t")
+           for field in line.split("\t") if field.startswith("ID:")}
+    program = "theBIGbam"
+    suffix = 0
+    while program in ids:
+        suffix += 1
+        program = f"theBIGbam.{suffix}"
+    header_lines.append(f"@PG\tID:{program}\tPN:theBIGbam\tVN:{version}\tCL:{command_line}")
+    if not any(line.startswith("@CO\ttheBIGbam:circular=") for line in header_lines):
+        header_lines.append(f"@CO\ttheBIGbam:circular={str(circular).lower()}")
+    if totals is not None:
+        header_lines = [line for line in header_lines if not line.startswith("@CO\ttheBIGbam:fastq=")]
+        reads, bases, pairs = totals
+        header_lines.append(f"@CO\ttheBIGbam:fastq={reads},{bases},{pairs}")
     new_header = "\n".join(header_lines) + "\n"
 
-    # Write new header to temp file, reheader to temp BAM, then replace original
-    header_file = Path(tempfile.mkstemp(suffix=".sam", prefix="header_")[1])
-    reheadered_bam = Path(tempfile.mkstemp(suffix=".bam", prefix="reheader_")[1])
-    try:
+    # Keep the replacement on the output filesystem to avoid a second BAM copy.
+    with tempfile.TemporaryDirectory(dir=bam_path.parent, prefix=".thebigbam-header-") as tmp:
+        header_file = Path(tmp) / "header.sam"
         header_file.write_text(new_header)
+        reheadered_bam = Path(tmp) / "reheader.bam"
         with reheadered_bam.open("wb") as out:
-            subprocess.run(
-                ["samtools", "reheader", str(header_file), str(bam_path)],
-                stdout=out, check=True,
-            )
-        shutil.move(str(reheadered_bam), str(bam_path))
-    finally:
-        for f in (header_file, reheadered_bam):
-            try:
-                f.unlink()
-            except OSError:
-                pass
+            subprocess.run(["samtools", "reheader", str(header_file), str(bam_path)], stdout=out, check=True)
+        reheadered_bam.replace(bam_path)
 
 
 def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optional[Path],
@@ -392,9 +390,6 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
                 check=True
             )
 
-        # Index final BAM
-        subprocess.run(["samtools", "index", "-@", str(threads), str(output_file)], check=True)
-
         # Inject @PG and @CO metadata headers
         cmd_parts = [mapper, str(assembly)]
         if read1:
@@ -408,12 +403,11 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
         command_line = "thebigbam mapping-per-sample " + " ".join(cmd_parts)
         _inject_bam_headers(output_file, circular, threads, command_line, totals)
 
-        # Re-index after header rewrite
-        subprocess.run(["samtools", "index", "-@", str(threads), str(output_file)], check=True)
-
-        # Convert doubled-reference circular BAM to SAM-spec circular BAM
+        # Circular conversion already indexes the final coordinate-sorted BAM.
         if circular:
             convert_circular_bam(output_file, output_file, threads=threads)
+        else:
+            subprocess.run(["samtools", "index", "-@", str(threads), str(output_file)], check=True)
 
     finally:
         # cleanup temporary files

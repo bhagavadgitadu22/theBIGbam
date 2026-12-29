@@ -197,10 +197,86 @@ fn decompress_blob<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyB
     Ok(PyBytes::new(py, &bytes))
 }
 
+#[pyfunction]
+#[pyo3(signature = (db, output, mag, view, column, diagnose=false))]
+fn export_matrix(
+    py: Python<'_>,
+    db: &str,
+    output: &str,
+    mag: bool,
+    view: &str,
+    column: &str,
+    diagnose: bool,
+) -> PyResult<(usize, usize)> {
+    py.allow_threads(|| crate::export::standard(db, output, mag, view, column, diagnose))
+        .map_err(|err| pyo3::exceptions::PyValueError::new_err(format!("{err:#}")))
+}
+
+#[pyfunction]
+#[pyo3(signature = (db, output, samples, mag, metric, min_af, min_depth, seed, scales, replicates, diagnose=false))]
+fn rarefy_export(
+    py: Python<'_>,
+    db: &str,
+    output: &str,
+    samples: Vec<crate::rarefaction::Sample>,
+    mag: bool,
+    metric: &str,
+    min_af: f64,
+    min_depth: f64,
+    seed: u64,
+    scales: (f64, f64),
+    replicates: u32,
+    diagnose: bool,
+) -> PyResult<usize> {
+    let export = crate::rarefaction::Export {
+        db,
+        mag,
+        metric,
+        min_af,
+        min_depth,
+        seed,
+        scales,
+        replicates,
+        diagnose,
+    };
+    py.allow_threads(|| export.run(samples, output))
+        .map_err(|err| pyo3::exceptions::PyValueError::new_err(format!("{err:#}")))
+}
+
+type HitTrack<'py> = (i16, Bound<'py, PyBytes>, Vec<(usize, Bound<'py, PyBytes>)>);
+
+#[pyfunction]
+fn encode_query_hits(
+    py: Python<'_>,
+    length: i32,
+    hits: Vec<(i64, i32, i32, i32)>,
+) -> PyResult<Vec<HitTrack<'_>>> {
+    let tracks =
+        py.allow_threads(|| crate::database::writer::mags::hits::encode_query_hits(length, hits))?;
+    Ok(tracks
+        .into_iter()
+        .map(|(id, blob)| {
+            let chunks = blob
+                .chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, chunk)| blob.should_store_chunk(chunk))
+                .map(|(index, chunk)| (index, PyBytes::new(py, chunk)))
+                .collect();
+            (id, PyBytes::new(py, &blob.zoom), chunks)
+        })
+        .collect())
+}
+
 /// theBIGbam Rust bindings for Python.
 #[pymodule]
 fn thebigbam_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(process_all_samples, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::cds::cds_mapping_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::cds::cds_gc_means, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_query_hits, m)?)?;
+    m.add_function(wrap_pyfunction!(export_matrix, m)?)?;
+    m.add_function(wrap_pyfunction!(rarefy_export, m)?)?;
     m.add_function(wrap_pyfunction!(decode_dense_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sparse_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sparse_chunk_with_metadata, m)?)?;

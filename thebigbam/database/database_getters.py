@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import duckdb
 
+from thebigbam.database.removal import remove as _remove
+
 
 @dataclass(frozen=True)
 class HistogramResult:
@@ -627,51 +629,32 @@ def list_variables(db_path, detailed=False):
 
     conn.close()
 
+def _list_names(db_path, table):
+    with duckdb.connect(db_path, read_only=True) as conn:
+        if not _table_exists(conn, table):
+            print("No MAG table in database (not in MAG mode)." if table == "MAG"
+                  else f"No {table} table in database (genbank-only mode).")
+            return
+        cursor = conn.execute(f"SELECT {table}_name FROM {table} ORDER BY 1")
+        batch = cursor.fetchmany(8192)
+        if not batch:
+            print(f"No {table if table == 'MAG' else table.lower()}s found in the database.")
+        while batch:
+            print("\n".join(str(row[0]) for row in batch))
+            batch = cursor.fetchmany(8192)
+
+
 def list_samples(db_path):
-    """Print Sample_name values from Sample table."""
-    conn = duckdb.connect(db_path, read_only=True)
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'Sample'")
-    if cur.fetchone() is None:
-        print("No samples in the database (genbank-only mode).", flush=True)
-        conn.close()
-        return
-    cur.execute("SELECT Sample_name FROM Sample ORDER BY Sample_name")
-    rows = [r[0] for r in cur.fetchall()]
-    if not rows:
-        print("No samples found in the database.", flush=True)
-    else:
-        for s in rows:
-            print(f"{s}", flush=True)
-    conn.close()
+    _list_names(db_path, "Sample")
+
 
 def list_contigs(db_path):
-    """Print Contig_name values from Contig table."""
-    conn = duckdb.connect(db_path, read_only=True)
-    cur = conn.cursor()
-    cur.execute("SELECT Contig_name FROM Contig ORDER BY Contig_name")
-    rows = [r[0] for r in cur.fetchall()]
-    if not rows:
-        print("No contigs found in the database.", flush=True)
-    else:
-        for c in rows:
-            print(f"{c}", flush=True)
-    conn.close()
+    _list_names(db_path, "Contig")
+
 
 def list_mags_cli(db_path):
-    """Print MAG_name values from MAG table."""
-    conn = duckdb.connect(db_path, read_only=True)
-    if conn.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'MAG'").fetchone() is None:
-        print("No MAG table in database (not in MAG mode).", flush=True)
-        conn.close()
-        return
-    rows = [r[0] for r in conn.execute("SELECT MAG_name FROM MAG ORDER BY MAG_name").fetchall()]
-    if not rows:
-        print("No MAGs found in the database.", flush=True)
-    else:
-        for m in rows:
-            print(f"{m}", flush=True)
-    conn.close()
+    _list_names(db_path, "MAG")
+
 
 SAMPLE_INTERNAL_COLUMNS = {
     'Sample_id', 'Sample_name', 'Sequencing_type',
@@ -804,272 +787,17 @@ def _table_exists(conn, table_name):
     ).fetchone() is not None
 
 
-def _delete_from(conn, table_name, column, value):
-    """Delete rows from a table if it exists. Returns number of deleted rows."""
-    if not _table_exists(conn, table_name):
-        return 0
-    count = conn.execute(
-        f'SELECT COUNT(*) FROM "{table_name}" WHERE "{column}" = ?', [value]
-    ).fetchone()[0]
-    if count > 0:
-        conn.execute(f'DELETE FROM "{table_name}" WHERE "{column}" = ?', [value])
-    return count
+def remove_sample(db_path, sample_name, diagnose=False):
+    _remove(db_path, "Sample", sample_name, diagnose)
 
 
-def _get_feature_tables(conn):
-    """Get all feature table names from the Variable table."""
-    if not _table_exists(conn, 'Variable'):
-        return []
-    return [
-        r[0] for r in conn.execute(
-            "SELECT Feature_table_name FROM Variable WHERE Feature_table_name IS NOT NULL"
-        ).fetchall()
-    ]
+def remove_contig(db_path, contig_name, diagnose=False):
+    _remove(db_path, "Contig", contig_name, diagnose)
 
 
-def _table_has_column(conn, table_name, column_name):
-    """Check if a table has a specific column."""
-    cols = [r[0] for r in conn.execute(f'DESCRIBE "{table_name}"').fetchall()]
-    return column_name in cols
+def remove_mag(db_path, mag_name, diagnose=False):
+    _remove(db_path, "MAG", mag_name, diagnose)
 
-
-def _recompute_sample_counts(conn):
-    """Recompute Number_of_samples on Contig (and MAG if in MAG mode)."""
-    if _table_exists(conn, 'Contig') and _table_has_column(conn, 'Contig', 'Number_of_samples'):
-        conn.execute("""
-            UPDATE Contig SET Number_of_samples = (
-                SELECT COUNT(DISTINCT Sample_id) FROM Coverage
-                WHERE Coverage.Contig_id = Contig.Contig_id)
-        """)
-    if _table_exists(conn, 'MAG') and _table_has_column(conn, 'MAG', 'Number_of_samples'):
-        conn.execute("""
-            UPDATE MAG SET Number_of_samples = (
-                SELECT COUNT(DISTINCT c.Sample_id)
-                FROM Coverage c
-                JOIN MAG_contigs_association mca ON mca.Contig_id = c.Contig_id
-                WHERE mca.MAG_id = MAG.MAG_id)
-        """)
-
-
-def _recompute_mapped_reads(conn):
-    """Recompute Number_of_mapped_reads from remaining Coverage entries."""
-    if _table_exists(conn, 'Sample') and _table_exists(conn, 'Coverage'):
-        conn.execute("""
-            UPDATE Sample SET Number_of_mapped_reads = (
-                SELECT COALESCE(SUM(Read_count), 0) FROM Coverage
-                WHERE Coverage.Sample_id = Sample.Sample_id)
-        """)
-
-
-def _delete_contig_annotations(conn, contig_id):
-    """Delete annotation data for a contig (core table + sub-tables)."""
-    if not _table_exists(conn, 'Contig_annotation_core'):
-        return
-    anno_ids = [r[0] for r in conn.execute(
-        "SELECT Annotation_id FROM Contig_annotation_core WHERE Contig_id = ?", [contig_id]
-    ).fetchall()]
-    if anno_ids:
-        placeholders = ','.join('?' * len(anno_ids))
-        for table in ['Annotation_segments', 'Annotation_qualifier', 'Annotation_sequence']:
-            if _table_exists(conn, table):
-                conn.execute(f'DELETE FROM "{table}" WHERE Annotation_id IN ({placeholders})', anno_ids)
-    _delete_from(conn, 'Contig_qualifier', 'Contig_id', contig_id)
-    _delete_from(conn, 'Contig_annotation_core', 'Contig_id', contig_id)
-
-
-def remove_sample(db_path, sample_name):
-    """Remove a sample and all its associated data from the database."""
-    conn = duckdb.connect(db_path)
-
-    if not _table_exists(conn, 'Sample'):
-        conn.close()
-        print("No Sample table in database (genbank-only mode).", flush=True)
-        return
-
-    row = conn.execute(
-        "SELECT Sample_id FROM Sample WHERE Sample_name = ?", [sample_name]
-    ).fetchone()
-    if row is None:
-        conn.close()
-        print(f"Error: sample '{sample_name}' not found in database.", flush=True)
-        return
-    sample_id = row[0]
-
-    # Delete Phage_termini via Phage_mechanisms packaging IDs
-    if _table_exists(conn, 'Phage_mechanisms') and _table_exists(conn, 'Phage_termini'):
-        conn.execute(
-            "DELETE FROM Phage_termini WHERE Packaging_id IN "
-            "(SELECT Packaging_id FROM Phage_mechanisms WHERE Sample_id = ?)",
-            [sample_id],
-        )
-
-    # Delete from all fixed tables that reference Sample_id
-    for table in [
-        'Phage_mechanisms', 'Coverage', 'Misassembly', 'Microdiversity',
-        'Side_misassembly', 'Topology',
-        'Feature_blob', 'Feature_blob_chunk',
-        'MAG_coverage',
-    ]:
-        _delete_from(conn, table, 'Sample_id', sample_id)
-
-    # Delete from dynamic feature tables
-    for ft in _get_feature_tables(conn):
-        if _table_exists(conn, ft) and _table_has_column(conn, ft, 'Sample_id'):
-            _delete_from(conn, ft, 'Sample_id', sample_id)
-
-    # Delete the sample row itself
-    conn.execute("DELETE FROM Sample WHERE Sample_id = ?", [sample_id])
-
-    _recompute_sample_counts(conn)
-    update_database_metadata(conn)
-    conn.close()
-    print(f"Removed sample '{sample_name}' and all associated data.", flush=True)
-
-
-def remove_contig(db_path, contig_name):
-    """Remove a contig and all its associated data from the database (contig-mode only)."""
-    conn = duckdb.connect(db_path)
-
-    if _table_exists(conn, 'MAG'):
-        conn.close()
-        print("Error: cannot remove individual contigs in a MAG-mode database. "
-              "Use remove-mag instead.", flush=True)
-        return
-
-    row = conn.execute(
-        "SELECT Contig_id FROM Contig WHERE Contig_name = ?", [contig_name]
-    ).fetchone()
-    if row is None:
-        conn.close()
-        print(f"Error: contig '{contig_name}' not found in database.", flush=True)
-        return
-    contig_id = row[0]
-
-    # Delete Phage_termini via Phage_mechanisms packaging IDs
-    if _table_exists(conn, 'Phage_mechanisms') and _table_exists(conn, 'Phage_termini'):
-        conn.execute(
-            "DELETE FROM Phage_termini WHERE Packaging_id IN "
-            "(SELECT Packaging_id FROM Phage_mechanisms WHERE Contig_id = ?)",
-            [contig_id],
-        )
-
-    # Delete annotation sub-tables (Contig_annotation is a VIEW, not a table)
-    _delete_contig_annotations(conn, contig_id)
-
-    # Delete from all fixed tables that reference Contig_id
-    for table in [
-        'Phage_mechanisms', 'Coverage', 'Misassembly', 'Microdiversity',
-        'Side_misassembly', 'Topology',
-        'Contig_sequence',
-        'Contig_directRepeats', 'Contig_invertedRepeats',
-        'Terminal_repeat_search', 'Terminal_repeat_evidence',
-        'Contig_GCContent', 'Contig_GCSkew',
-        'Contig_direct_repeat_count', 'Contig_inverted_repeat_count',
-        'Contig_direct_repeat_identity', 'Contig_inverted_repeat_identity',
-        'Contig_blob', 'Contig_blob_chunk',
-        'Feature_blob', 'Feature_blob_chunk',
-    ]:
-        _delete_from(conn, table, 'Contig_id', contig_id)
-
-    # Delete from dynamic feature tables
-    for ft in _get_feature_tables(conn):
-        if _table_exists(conn, ft) and _table_has_column(conn, ft, 'Contig_id'):
-            _delete_from(conn, ft, 'Contig_id', contig_id)
-
-    # Delete the contig row itself
-    conn.execute("DELETE FROM Contig WHERE Contig_id = ?", [contig_id])
-
-    _recompute_mapped_reads(conn)
-    update_database_metadata(conn)
-    conn.close()
-    print(f"Removed contig '{contig_name}' and all associated data.", flush=True)
-
-
-
-
-def remove_mag(db_path, mag_name):
-    """Remove a MAG and all its associated data from the database."""
-    conn = duckdb.connect(db_path)
-
-    if not _table_exists(conn, 'MAG'):
-        conn.close()
-        print("No MAG table in database (not in MAG mode).", flush=True)
-        return
-
-    row = conn.execute(
-        "SELECT MAG_id FROM MAG WHERE MAG_name = ?", [mag_name]
-    ).fetchone()
-    if row is None:
-        conn.close()
-        print(f"Error: MAG '{mag_name}' not found in database.", flush=True)
-        return
-    mag_id = row[0]
-
-    # Delete MAG-level data
-    for table in [
-        'MAG_coverage',
-    ]:
-        _delete_from(conn, table, 'MAG_id', mag_id)
-
-    # Get contigs belonging to this MAG
-    contig_ids = [
-        r[0] for r in conn.execute(
-            "SELECT Contig_id FROM MAG_contigs_association WHERE MAG_id = ?",
-            [mag_id],
-        ).fetchall()
-    ]
-
-    # Delete per-contig data for each member contig
-    for contig_id in contig_ids:
-        # Phage termini via Phage_mechanisms
-        if _table_exists(conn, 'Phage_mechanisms') and _table_exists(conn, 'Phage_termini'):
-            conn.execute(
-                "DELETE FROM Phage_termini WHERE Packaging_id IN "
-                "(SELECT Packaging_id FROM Phage_mechanisms WHERE Contig_id = ?)",
-                [contig_id],
-            )
-
-        # Annotation sub-tables (Contig_annotation is a VIEW, not a table)
-        _delete_contig_annotations(conn, contig_id)
-
-        for table in [
-            'Phage_mechanisms', 'Coverage', 'Misassembly', 'Microdiversity',
-            'Side_misassembly', 'Topology',
-            'Contig_sequence',
-            'Contig_directRepeats', 'Contig_invertedRepeats',
-            'Terminal_repeat_search', 'Terminal_repeat_evidence',
-            'Contig_GCContent', 'Contig_GCSkew',
-            'Contig_direct_repeat_count', 'Contig_inverted_repeat_count',
-            'Contig_direct_repeat_identity', 'Contig_inverted_repeat_identity',
-            'Contig_blob', 'Contig_blob_chunk',
-            'Feature_blob', 'Feature_blob_chunk',
-        ]:
-            _delete_from(conn, table, 'Contig_id', contig_id)
-
-        # Inter-contig BLAST hits (dual-column foreign key)
-        if _table_exists(conn, 'Contig_blast_hits'):
-            conn.execute(
-                "DELETE FROM Contig_blast_hits WHERE Contig_id_1 = ? OR Contig_id_2 = ?",
-                [contig_id, contig_id],
-            )
-
-        # Dynamic feature tables
-        for ft in _get_feature_tables(conn):
-            if _table_exists(conn, ft) and _table_has_column(conn, ft, 'Contig_id'):
-                _delete_from(conn, ft, 'Contig_id', contig_id)
-
-        # Delete the contig row itself
-        conn.execute("DELETE FROM Contig WHERE Contig_id = ?", [contig_id])
-
-    # Delete association rows and the MAG row itself
-    _delete_from(conn, 'MAG_contigs_association', 'MAG_id', mag_id)
-    conn.execute("DELETE FROM MAG WHERE MAG_id = ?", [mag_id])
-
-    _recompute_mapped_reads(conn)
-    _recompute_sample_counts(conn)
-    update_database_metadata(conn)
-    conn.close()
-    print(f"Removed MAG '{mag_name}' and all associated data ({len(contig_ids)} contigs).", flush=True)
 
 def main(argv=None):
     import argparse

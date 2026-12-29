@@ -10,6 +10,7 @@ Consecutive positions with the same value are collapsed into one row (RLE).
 
 import io as _io
 import sys
+from collections import defaultdict
 
 import duckdb
 import numpy as np
@@ -27,6 +28,7 @@ from thebigbam.database.blob_decoder import (
     is_contig_blob_feature,
     is_sparse_zoom_blob,
 )
+from thebigbam.database.diagnostics import stage
 
 
 def add_inspect_args(parser):
@@ -65,14 +67,15 @@ def run_inspect(args):
     if args.mag:
         # Expand MAG names → member contigs, recording the MAG association and offset
         contigs = []
+        members = defaultdict(list)
+        for mag, cn, offset in conn.execute("""
+            SELECT mg.MAG_name, c.Contig_name, a.Offset_in_MAG FROM Contig c
+            JOIN MAG_contigs_association a USING(Contig_id) JOIN MAG mg USING(MAG_id)
+            WHERE mg.MAG_name IN (SELECT unnest(?)) ORDER BY a.Offset_in_MAG
+        """, [mags]).fetchall():
+            members[mag].append((cn, offset))
         for mag_name in mags:
-            rows = conn.execute(
-                "SELECT c.Contig_name, mca.Offset_in_MAG FROM Contig c "
-                "JOIN MAG_contigs_association mca ON mca.Contig_id = c.Contig_id "
-                "JOIN MAG mg ON mg.MAG_id = mca.MAG_id "
-                "WHERE mg.MAG_name = ?",
-                [mag_name],
-            ).fetchall()
+            rows = members[mag_name]
             if not rows:
                 print(f"# ERROR: MAG '{mag_name}' not found or has no member contigs, skipping.", file=sys.stderr, flush=True)
                 continue
@@ -89,10 +92,17 @@ def run_inspect(args):
     else:
         sys.stdout.buffer.write(b"contig\tsample\tfeature\tposition_start\tposition_end\tvalue\n")
 
+    resolved = {name: (cid, length) for name, cid, length in conn.execute(
+        "SELECT Contig_name, Contig_id, Contig_length FROM Contig WHERE Contig_name IN (SELECT unnest(?))",
+        [contigs]).fetchall()}
+    feature_ids = {name: feature_name_to_id(name, conn) for name in features}
+    sample_ids = {}
+    if samples and any(fid is not None and not is_contig_blob_feature(n) for n, fid in feature_ids.items()):
+        sample_ids = dict(conn.execute(
+            "SELECT Sample_name, Sample_id FROM Sample WHERE Sample_name IN (SELECT unnest(?))",
+            [samples]).fetchall())
     for contig_name in contigs:
-        row = conn.execute(
-            "SELECT Contig_id, Contig_length FROM Contig WHERE Contig_name = ?", [contig_name]
-        ).fetchone()
+        row = resolved.get(contig_name)
         if row is None:
             print(f"# ERROR: Contig '{contig_name}' not found, skipping.", file=sys.stderr, flush=True)
             continue
@@ -114,7 +124,7 @@ def run_inspect(args):
             local_re = region_end
 
         for feature_name in features:
-            fid = feature_name_to_id(feature_name, conn)
+            fid = feature_ids[feature_name]
 
             if is_contig_blob_feature(feature_name):
                 if fid is None:
@@ -129,18 +139,9 @@ def run_inspect(args):
                 if not samples:
                     print(f"# ERROR: '{feature_name}' is sample-level — --sample required, skipping.", file=sys.stderr, flush=True)
                     continue
-                for sample_name in samples:
-                    row = conn.execute("SELECT Sample_id FROM Sample WHERE Sample_name = ?", [sample_name]).fetchone()
-                    if row is None:
-                        print(f"# ERROR: Sample '{sample_name}' not found, skipping.", file=sys.stderr, flush=True)
-                        continue
-                    sample_id = row[0]
-                    _inspect_sample_feature(
-                        conn, contig_id, contig_name, sample_name, sample_id,
-                        feature_name, fid,
-                        local_rs, local_re, zoom_bin_size,
-                        mag_name=contig_mag, mag_offset=mag_offset,
-                    )
+                with stage(getattr(args, "diagnose", False), f"Inspect {contig_name} {feature_name}"):
+                    _inspect_samples(conn, contig_id, contig_name, samples, sample_ids, feature_name, fid,
+                                     local_rs, local_re, zoom_bin_size, contig_mag, mag_offset)
             else:
                 print(f"# ERROR: Unknown feature '{feature_name}', skipping.", file=sys.stderr, flush=True)
 
@@ -224,40 +225,46 @@ def _inspect_repeat_regions(conn, contig_id, contig_name, feature_name,
                np.asarray(ends, dtype=np.int64), np.round(values, 4), mag_name=mag_name)
 
 
-def _inspect_sample_feature(conn, contig_id, contig_name, sample_name, sample_id,
-                            feature_name, fid,
-                            region_start, region_end, zoom_bin_size,
-                            mag_name="", mag_offset=0):
-    """Inspect a sample-level feature from Feature_blob / Feature_blob_chunk."""
-    row = conn.execute(
-        "SELECT Zoom_data FROM Feature_blob WHERE Contig_id = ? AND Sample_id = ? AND Feature_id = ?",
-        [contig_id, sample_id, fid],
-    ).fetchone()
-    if row is None:
-        return
-    zoom_blob = bytes(row[0])
-
-    if zoom_bin_size is not None:
-        _print_zoom_rows(conn, zoom_blob, zoom_bin_size, contig_name, sample_name, feature_name, region_start, region_end,
-                         mag_name=mag_name, mag_offset=mag_offset)
-        return
-
-    scale_div = get_blob_scale(conn, feature_name)
-    chunk_sz = get_chunk_size(conn)
-    sparse = is_sparse_zoom_blob(zoom_blob)
-    chunk_rows = _fetch_feature_chunks(conn, contig_id, sample_id, fid, region_start, region_end, chunk_sz)
-    if not chunk_rows:
-        return
-
+def _inspect_samples(conn, contig_id, contig_name, samples, sample_ids, feature_name, fid,
+                     start, end, zoom_bin_size, mag, offset):
+    """Bound the number of resident tracks, preserving requested sample order."""
     from .blob_decoder import get_zoom_reference_length
-    length = get_zoom_reference_length(zoom_blob)
-    if sparse:
-        data = decode_raw_sparse_chunks(chunk_rows, scale_div, chunk_sz, total_values=length)
-    else:
-        data = decode_raw_chunks(chunk_rows, scale_div, chunk_sz, total_values=length)
 
-    _print_rows(contig_name, sample_name, feature_name, data["x"], data["y"], region_start, region_end,
-                mag_name=mag_name, mag_offset=mag_offset)
+    chunk_size = get_chunk_size(conn)
+    for i in range(0, len(samples), 32):
+        batch = samples[i:i + 32]
+        ids = [sample_ids[name] for name in batch if name in sample_ids]
+        where = "Contig_id=? AND Feature_id=? AND Sample_id IN (SELECT unnest(?))"
+        params = [contig_id, fid, ids]
+        zoom = dict(conn.execute(f"SELECT Sample_id, Zoom_data FROM Feature_blob WHERE {where}",
+                                 params).fetchall()) if ids else {}
+        chunks = defaultdict(list)
+        if zoom and zoom_bin_size is None:
+            if start is not None:
+                where += " AND Chunk_idx BETWEEN ? AND ?"
+                params.extend([max(0, (start - 1) // chunk_size), (end - 1) // chunk_size])
+            for sid, index, data in conn.execute(
+                f"SELECT Sample_id, Chunk_idx, Data FROM Feature_blob_chunk WHERE {where} ORDER BY Chunk_idx",
+                params,
+            ).fetchall():
+                chunks[sid].append((index, data))
+        for name in batch:
+            sid = sample_ids.get(name)
+            if sid is None:
+                print(f"# ERROR: Sample '{name}' not found, skipping.", file=sys.stderr, flush=True)
+                continue
+            if sid not in zoom:
+                continue
+            blob = zoom[sid]
+            if zoom_bin_size is not None:
+                _print_zoom_rows(conn, blob, zoom_bin_size, contig_name, name, feature_name, start, end,
+                                 mag_name=mag, mag_offset=offset)
+            elif chunks[sid]:
+                decoder = decode_raw_sparse_chunks if is_sparse_zoom_blob(blob) else decode_raw_chunks
+                data = decoder(chunks[sid], get_blob_scale(conn, feature_name), chunk_size,
+                               total_values=get_zoom_reference_length(blob))
+                _print_rows(contig_name, name, feature_name, data["x"], data["y"], start, end,
+                            mag_name=mag, mag_offset=offset)
 
 
 def _fetch_contig_chunks(conn, contig_id, fid, region_start, region_end, chunk_sz, gc_win):
@@ -275,25 +282,6 @@ def _fetch_contig_chunks(conn, contig_id, fid, region_start, region_end, chunk_s
             "SELECT Chunk_idx, Data FROM Contig_blob_chunk "
             "WHERE Contig_id=? AND Feature_id=? ORDER BY Chunk_idx",
             [contig_id, fid],
-        ).fetchall()
-    return [(r[0], r[1]) for r in rows] if rows else []
-
-
-def _fetch_feature_chunks(conn, contig_id, sample_id, fid, region_start, region_end, chunk_sz):
-    """Fetch Feature_blob_chunk rows, optionally limited to region."""
-    if region_start is not None:
-        first_idx = max(0, (region_start - 1) // chunk_sz)
-        last_idx = (region_end - 1) // chunk_sz
-        rows = conn.execute(
-            "SELECT Chunk_idx, Data FROM Feature_blob_chunk "
-            "WHERE Contig_id=? AND Sample_id=? AND Feature_id=? AND Chunk_idx BETWEEN ? AND ? ORDER BY Chunk_idx",
-            [contig_id, sample_id, fid, first_idx, last_idx],
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT Chunk_idx, Data FROM Feature_blob_chunk "
-            "WHERE Contig_id=? AND Sample_id=? AND Feature_id=? ORDER BY Chunk_idx",
-            [contig_id, sample_id, fid],
         ).fetchall()
     return [(r[0], r[1]) for r in rows] if rows else []
 

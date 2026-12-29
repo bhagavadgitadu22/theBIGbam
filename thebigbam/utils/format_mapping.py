@@ -177,13 +177,6 @@ def run_format_mapping(args) -> int:
             for p in procs:
                 p.wait()
 
-        # Index
-        subprocess.run(["samtools", "index", "-@", str(threads), str(output_path)], check=True)
-
-        # Report output stats from index (no data pass)
-        total_output = _count_from_idxstats(str(output_path), threads)
-        print(f"Output: {total_output:,} reads in {output_path}", flush=True)
-
         # Inject @PG and @CO headers
         cmd_parts = ["-i", str(input_path), "-o", str(output_path)]
         if args.assembly:
@@ -197,8 +190,12 @@ def run_format_mapping(args) -> int:
         command_line = "thebigbam format-mapping " + " ".join(cmd_parts)
         _inject_bam_headers(output_path, circular=False, threads=threads, command_line=command_line)
 
-        # Re-index after header rewrite
+        # Index once after rewriting the header.
         subprocess.run(["samtools", "index", "-@", str(threads), str(output_path)], check=True)
+
+        # Report output stats from index (no data pass)
+        total_output = _count_from_idxstats(str(output_path), threads)
+        print(f"Output: {total_output:,} reads in {output_path}", flush=True)
 
         print(f"Done. Output: {output_path} (+{output_path}.bai)", flush=True)
         return 0

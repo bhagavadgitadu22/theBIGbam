@@ -49,3 +49,69 @@ def test_purge_mapping_data_handles_sample_count_schemas(tmp_path, monkeypatch, 
         if mode in ("contig", "mag"):
             table = "MAG" if mode == "mag" else "Contig"
             assert conn.execute(f'SELECT Number_of_samples FROM "{table}"').fetchone() == (1,)
+
+
+def test_direct_purge_preserves_schema_and_retained_blobs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("importlib.metadata.version", lambda _name: "test-version")
+    source = tmp_path / "original's.db"
+    output = tmp_path / "purged.db"
+    with duckdb.connect(str(source)) as conn:
+        conn.execute("""
+            CREATE TABLE Database_metadata(Key VARCHAR, Value VARCHAR);
+            INSERT INTO Database_metadata VALUES ('Modules', 'Coverage'), ('Min_occurrences', '2');
+            CREATE TABLE Contig(Contig_id INTEGER PRIMARY KEY, Number_of_samples INTEGER);
+            INSERT INTO Contig VALUES (1, 1);
+            CREATE TABLE Annotation(Contig_id INTEGER REFERENCES Contig(Contig_id), Data BLOB);
+            INSERT INTO Annotation VALUES (1, from_hex('00FF0D0A'));
+            CREATE INDEX annotation_index ON Annotation(Contig_id);
+            CREATE VIEW Retained AS SELECT * FROM Annotation;
+            CREATE TABLE Sample(Sample_id INTEGER PRIMARY KEY);
+            INSERT INTO Sample VALUES (1);
+            CREATE TABLE Sample_processing(Sample_id INTEGER PRIMARY KEY, State VARCHAR);
+            INSERT INTO Sample_processing VALUES (1, 'complete');
+            CREATE TABLE Feature_blob_chunk(Sample_id INTEGER, Data BLOB);
+            INSERT INTO Feature_blob_chunk VALUES (1, from_hex('C0FFEE'));
+            CREATE VIEW Explicit_coverage AS SELECT Sample_id FROM Sample;
+            CREATE SCHEMA custom;
+            CREATE TABLE custom."extra track" AS SELECT 12 AS score;
+        """)
+    purge_mapping_data(source, output, diagnose=True)
+    log = capsys.readouterr().out
+    assert "Copy main.Annotation completed in" in log
+    assert "Skip Feature_blob_chunk (count rows only)" in log
+    assert "Copy main.Feature_blob_chunk" not in log
+    assert "Checkpoint output completed in" in log
+    assert "Total elapsed" in log
+    with duckdb.connect(str(output), read_only=True) as conn:
+        assert conn.execute("SELECT hex(Data) FROM Retained").fetchone() == ("00FF0D0A",)
+        assert conn.execute('SELECT * FROM custom."extra track"').fetchone() == (12,)
+        assert conn.execute("SELECT * FROM Contig").fetchall() == [(1, None)]
+        assert conn.execute("SELECT * FROM Sample_processing").fetchall() == []
+        assert conn.execute("SELECT * FROM Feature_blob_chunk").fetchall() == []
+        assert conn.execute("SELECT * FROM Database_metadata").fetchall() == [("Modules", "Coverage")]
+        assert conn.execute("SELECT index_name FROM duckdb_indexes()").fetchall() == [("annotation_index",)]
+        assert conn.execute("SELECT count(*) FROM duckdb_constraints() WHERE constraint_type='FOREIGN KEY'").fetchone() == (1,)
+        assert ("Explicit_coverage",) not in conn.execute("SHOW TABLES").fetchall()
+    with duckdb.connect(str(source), read_only=True) as conn:
+        assert conn.execute("SELECT * FROM Explicit_coverage").fetchall() == [(1,)]
+        assert conn.execute("SELECT hex(Data) FROM Feature_blob_chunk").fetchone() == ("C0FFEE",)
+
+
+def test_failed_purge_leaves_no_partial_database(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.db"
+    output = tmp_path / "output.db"
+    with duckdb.connect(str(source)) as conn:
+        conn.execute("CREATE TABLE Database_metadata(Key VARCHAR, Value VARCHAR)")
+
+    def fail(_conn):
+        raise RuntimeError("metadata failure")
+
+    monkeypatch.setattr("thebigbam.database.purge_data.update_database_metadata", fail)
+    with pytest.raises(RuntimeError, match="metadata failure"):
+        purge_mapping_data(source, output)
+    assert "[diagnose]" not in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == [source]
+    output.write_bytes(b"prior result")
+    with pytest.raises(FileExistsError):
+        purge_mapping_data(source, output)
+    assert output.read_bytes() == b"prior result"

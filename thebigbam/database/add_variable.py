@@ -1,10 +1,11 @@
-import csv
+import os
 import re
 import traceback
 
 import duckdb
 
 from thebigbam.database.database_getters import update_database_metadata
+from thebigbam.database.diagnostics import stage
 
 
 def config_feature_subplot(subplot, module, plot_type, color, title, alpha=0.8, fill_alpha=0.4, size=1, help=""):
@@ -33,6 +34,69 @@ def add_add_variable_args(parser):
     parser.add_argument('--title', required=True, help='Title for the variable')
     parser.add_argument('--csv', dest='csv_file', required=True, help='CSV file with variable data. Required columns Contig,Sample,First_position,Last_position,Value. If all values for Sample are empty a Contig feature will be added instead of Contig/Sample pair feature.')
     parser.add_argument('--force', action='store_true', default=False, help='Replace an existing custom variable with the same name')
+
+
+def _stage_intervals(conn, csv_file):
+    # Keep names as strings (including leading zeros). Reject decimal coordinates
+    # explicitly because DuckDB's integer cast would silently round them.
+    conn.execute("""
+        CREATE TEMP TABLE intervals AS
+        SELECT row_number() OVER () AS line_no, trim(Contig) AS cname,
+            coalesce(trim(Sample), '') AS sname,
+            CASE WHEN regexp_full_match(trim(First_position), '[+-]?[0-9]+')
+                 THEN try_cast(First_position AS INTEGER) END AS first_pos,
+            CASE WHEN regexp_full_match(trim(Last_position), '[+-]?[0-9]+')
+                 THEN try_cast(Last_position AS INTEGER) END AS last_pos,
+            try_cast(Value AS DOUBLE) AS score
+        FROM read_csv(?, header=true, delim=',', all_varchar=true, parallel=false)
+    """, [os.fspath(csv_file)])
+    total, blank = conn.execute("SELECT count(*), count(*) FILTER (sname='') FROM intervals").fetchone()
+    if blank and blank != total:
+        raise ValueError("Mixed Sample values — either fill Sample for all rows or leave empty for all.")
+    contig_only = blank == total
+    sample_id, sample_join = "NULL::INTEGER AS Sample_id", ""
+    if not contig_only:
+        sample_id, sample_join = "s.Sample_id", "LEFT JOIN Sample s ON s.Sample_name=i.sname"
+    conn.execute(f"""
+        CREATE TEMP TABLE matched AS
+        SELECT i.*, c.Contig_id, c.Contig_length, {sample_id}
+        FROM intervals i LEFT JOIN Contig c ON c.Contig_name=i.cname {sample_join}
+    """)
+    conn.execute("DROP TABLE intervals")
+    error = conn.execute("""
+        SELECT line_no, problem FROM (
+            SELECT line_no, CASE
+                WHEN first_pos IS NULL OR last_pos IS NULL OR score IS NULL THEN 'Invalid number'
+                WHEN Contig_id IS NULL THEN 'Unknown contig ' || coalesce(cname, '')
+                WHEN first_pos > last_pos THEN 'first_position > last_position'
+                WHEN first_pos < 0 OR last_pos > Contig_length THEN 'Position out of bounds for ' || cname
+                WHEN sname <> '' AND Sample_id IS NULL THEN 'Unknown sample ' || sname
+            END AS problem FROM matched
+        ) WHERE problem IS NOT NULL ORDER BY line_no LIMIT 1
+    """).fetchone()
+    if error:
+        raise ValueError(f"{error[1]} at line {error[0]}")
+    if contig_only:
+        conn.execute("CREATE TEMP VIEW accepted AS SELECT * FROM matched")
+    else:
+        conn.execute("""CREATE TEMP TABLE present AS
+            SELECT DISTINCT Contig_id, Sample_id FROM matched SEMI JOIN Coverage USING(Contig_id, Sample_id)""")
+        missing = conn.execute("""SELECT DISTINCT cname, sname FROM matched
+            ANTI JOIN present USING(Contig_id, Sample_id)""")
+        while batch := missing.fetchmany(1024):
+            for contig, sample in batch:
+                print(f"WARNING: No presence record for contig '{contig}' and sample '{sample}'. "
+                      "Associated data was not written into the database")
+        conn.execute("""CREATE TEMP VIEW accepted AS
+            SELECT * FROM matched SEMI JOIN present USING(Contig_id, Sample_id)""")
+    overlap = conn.execute("""
+        SELECT cname, sname, line_no FROM accepted
+        QUALIFY lag(last_pos) OVER (PARTITION BY Contig_id, Sample_id ORDER BY first_pos, last_pos) >= first_pos
+        LIMIT 1
+    """).fetchone()
+    if overlap:
+        raise ValueError(f"Overlapping ranges detected for contig '{overlap[0]}', sample '{overlap[1]}' at line {overlap[2]}")
+    return contig_only, conn.execute("SELECT count(*) FROM accepted").fetchone()[0]
 
 
 def run_add_variable(args):
@@ -80,127 +144,13 @@ def run_add_variable(args):
             ).fetchone():
                 raise ValueError(f"Variable '{var_name}' does not have a dedicated custom table.")
 
-        # --- Read known samples and contigs ---
-        conn.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'Sample'")
-        if conn.fetchone() is not None:
-            conn.execute("SELECT Sample_name, Sample_id FROM Sample")
-            samples = dict(conn.fetchall())
-        else:
-            samples = {}
-        conn.execute("SELECT Contig_name, Contig_id, Contig_length FROM Contig")
-        contigs_info = {row[0]: (row[1], row[2]) for row in conn.fetchall()}
-
-        # --- Pre-read CSV and detect contig-only mode ---
-        with open(csv_file, newline="") as f:
-            reader = csv.DictReader(f)
-            raw_rows = list(reader)
-
-        sample_values = [r.get("Sample", "").strip() for r in raw_rows]
-        all_samples_empty = all(s == "" for s in sample_values)
-        any_samples_empty = any(s == "" for s in sample_values)
-        if any_samples_empty and not all_samples_empty:
-            raise ValueError("ERROR: Mixed Sample values — either fill Sample for all rows or leave empty for all.")
-        contig_only = all_samples_empty
-        if not contig_only and not samples:
-            raise ValueError("ERROR: CSV has Sample values but database has no samples (genbank-only mode). Leave the Sample column empty for contig-level variables.")
-
-        # Set feature table name based on mode
+        diagnose = getattr(args, "diagnose", False)
+        with stage(diagnose, "Read and validate intervals"):
+            contig_only, count = _stage_intervals(conn, csv_file)
         feature_table = f"Contig_{var_name}" if contig_only else f"Feature_{var_name}"
 
-        # --- Validate rows ---
-        rows_to_insert = []
-        presences_validated = []
-        absences_validated = []
-
-        for line_no, row in enumerate(raw_rows, start=1):
-            try:
-                sample = row["Sample"].strip()
-                contig = row["Contig"].strip()
-                first_pos = int(row["First_position"])
-                last_pos = int(row["Last_position"])
-                value = float(row["Value"])
-            except KeyError:
-                raise ValueError("ERROR: CSV missing required columns (Contig,Sample,First_position,Last_position,Value)")
-            except ValueError:
-                raise ValueError(f"ERROR: Invalid number at line {line_no}: {row}")
-
-            # --- Check contig existence ---
-            if contig not in contigs_info:
-                raise ValueError(f"ERROR: Contig '{contig}' not found in database (line {line_no})")
-
-            contig_id, contig_length = contigs_info[contig]
-            if first_pos > last_pos:
-                raise ValueError(f"ERROR: first_position > last_position at line {line_no}")
-            if first_pos < 0 or last_pos > contig_length:
-                raise ValueError(f"ERROR: Position out of bounds for contig '{contig}' (length {contig_length}) at line {line_no}")
-
-            if contig_only:
-                rows_to_insert.append((contig_id, first_pos, last_pos, value))
-            else:
-                # --- Check sample existence ---
-                if sample not in samples:
-                    raise ValueError(f"ERROR: Sample '{sample}' not found in database (line {line_no})")
-
-                # --- Check sample/contig pair is present ---
-                sample_id = samples[sample]
-                if (contig_id, sample_id) not in presences_validated and (contig_id, sample_id) not in absences_validated:
-                    conn.execute("SELECT 1 FROM Coverage WHERE Contig_id=? AND Sample_id=? LIMIT 1", (contig_id, sample_id))
-                    exists = conn.fetchone() is not None
-
-                    if not exists:
-                        absences_validated.append((contig_id, sample_id))
-                        print(f"WARNING: No presence record for contig '{contig}' and sample '{sample}'. Associated data was not written into the database", flush=True)
-                    else:
-                        presences_validated.append((contig_id, sample_id))
-
-                if (contig_id, sample_id) in presences_validated:
-                    rows_to_insert.append((contig_id, sample_id, first_pos, last_pos, value))
-
-        # --- Check for overlapping ranges ---
-        if contig_only:
-            # Group rows by (contig_id,)
-            groups = {}
-            for contig_id, first_pos, last_pos, value in rows_to_insert:
-                key = (contig_id,)
-                if key not in groups:
-                    groups[key] = []
-                groups[key].append((first_pos, last_pos))
-
-            for (contig_id,), ranges in groups.items():
-                sorted_ranges = sorted(ranges)
-                for i in range(len(sorted_ranges) - 1):
-                    curr_start, curr_end = sorted_ranges[i]
-                    next_start, next_end = sorted_ranges[i + 1]
-                    if curr_end >= next_start:
-                        contig_name = [name for name, (cid, _) in contigs_info.items() if cid == contig_id][0]
-                        raise ValueError(
-                            f"ERROR: Overlapping ranges detected for contig '{contig_name}': "
-                            f"[{curr_start}, {curr_end}] overlaps with [{next_start}, {next_end}]"
-                        )
-        else:
-            # Group rows by (contig_id, sample_id)
-            groups = {}
-            for contig_id, sample_id, first_pos, last_pos, value in rows_to_insert:
-                key = (contig_id, sample_id)
-                if key not in groups:
-                    groups[key] = []
-                groups[key].append((first_pos, last_pos))
-
-            for (contig_id, sample_id), ranges in groups.items():
-                sorted_ranges = sorted(ranges)
-                for i in range(len(sorted_ranges) - 1):
-                    curr_start, curr_end = sorted_ranges[i]
-                    next_start, next_end = sorted_ranges[i + 1]
-                    if curr_end >= next_start:
-                        contig_name = [name for name, (cid, _) in contigs_info.items() if cid == contig_id][0]
-                        sample_name = [name for name, sid in samples.items() if sid == sample_id][0]
-                        raise ValueError(
-                            f"ERROR: Overlapping ranges detected for contig '{contig_name}' and sample '{sample_name}': "
-                            f"[{curr_start}, {curr_end}] overlaps with [{next_start}, {next_end}]"
-                        )
-
         if existing:
-            if not rows_to_insert:
+            if not count:
                 raise ValueError("No valid replacement records. Existing variable retained.")
             conn.execute(f'DROP TABLE "{existing_table}"')
             conn.execute("DELETE FROM Variable WHERE Variable_id=?", (existing_id,))
@@ -236,17 +186,14 @@ def run_add_variable(args):
             );
             """)
 
-        # --- Insert data ---
-        if contig_only:
-            if rows_to_insert:
-                conn.executemany(f"INSERT INTO {feature_table} (Contig_id, First_position, Last_position, Value) VALUES (?, ?, ?, ?)", rows_to_insert)
-        else:
-            if rows_to_insert:
-                conn.executemany(f"INSERT INTO {feature_table} (Contig_id, Sample_id, First_position, Last_position, Value) VALUES (?, ?, ?, ?, ?)", rows_to_insert)
+        with stage(diagnose, f"Insert {count} intervals"):
+            fields = "Contig_id" if contig_only else "Contig_id, Sample_id"
+            conn.execute(f"""INSERT INTO {feature_table}
+                SELECT {fields}, first_pos, last_pos, score FROM accepted ORDER BY line_no""")
 
         update_database_metadata(conn)
         conn.commit()
-        print(f"Variable '{var_name}' added and {len(rows_to_insert)} records inserted into '{feature_table}'", flush=True)
+        print(f"Variable '{var_name}' added and {count} records inserted into '{feature_table}'", flush=True)
 
     except (ValueError, OSError, duckdb.Error) as exc:
         print(f"Error: {exc}", flush=True)

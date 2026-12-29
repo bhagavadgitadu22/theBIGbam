@@ -48,7 +48,7 @@ thebigbam add-contig-metadata -d my_database.db --csv metadata.csv
 thebigbam add-mag-metadata -d my_database.db --csv metadata.csv
 ```
 
-To add sample metadata, metadata.csv has a header like Sample,Var1,Var2,... with Var1, Var2, etc. the new metadata columns. The same for contig and MAG metadata with Contig,Var1,Var2,... or MAG,Var1,Var2,...
+To add sample metadata, metadata.csv has a header like `Sample,Var1,Var2,...` with `Var1, Var2, etc.` the new metadata columns. The same for contig and MAG metadata with `Contig,Var1,Var2,...` or `MAG,Var1,Var2,...`.
 
 New custom variables can also be added:
 
@@ -57,7 +57,7 @@ thebigbam add-variable --db my_database.db --name test --type bars --color "#f60
 thebigbam add-variable --db my_database.db --name test2 --type curve --color "#aef1c2" --title "Test Curve" --csv variable_test2.csv
 ```
 
-The first example adds a new variable test that will be plotted using bars. The CSV containing the data must look like Contig,Sample,First_position,Last_position,Value. A row without Sample value is interpreted as a contig feature (like the GC content of a contig). The second example does the same but adding a variable that will be plotted as a curve.
+The first example adds a new variable test that will be plotted using bars. The CSV containing the data must look like `Contig,Sample,First_position,Last_position,Value`. A row without Sample value is interpreted as a contig feature (like the GC content of a contig). The second example does the same but adding a variable that will be plotted as a curve.
 
 ## Removing content from the database
 

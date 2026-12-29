@@ -1,9 +1,12 @@
 """Export a metric from the database as a contig × sample (or MAG × sample) TSV matrix."""
 
-import csv
+import os
 import sys
+from pathlib import Path
 
 import duckdb
+
+from thebigbam.database import rarefaction
 
 # Mapping: user-facing metric name → (contig_view, sql_column, mag_view_or_None)
 # mag_view is None when the metric has no MAG-level equivalent.
@@ -11,6 +14,7 @@ METRIC_TO_VIEW = {
     # Explicit_coverage / Explicit_coverage_per_MAG
     "Aligned_fraction_percentage": ("Explicit_coverage", "Aligned_fraction_percentage", "Explicit_coverage_per_MAG"),
     "Expected_aligned_fraction": ("Explicit_coverage", "Expected_aligned_fraction", "Explicit_coverage_per_MAG"),
+    "Aligned_bases": ("Explicit_coverage", None, "Explicit_coverage_per_MAG"),
     "Read_count": ("Explicit_coverage", "Read_count", "Explicit_coverage_per_MAG"),
     "Coverage_mean": ("Explicit_coverage", "Coverage_mean", "Explicit_coverage_per_MAG"),
     "Coverage_median": ("Explicit_coverage", "Coverage_median", "Explicit_coverage_per_MAG"),
@@ -61,14 +65,17 @@ METRIC_TO_VIEW = {
     "Terminase_percentage": ("Explicit_phage_mechanisms", "Terminase_percentage", None),
 }
 
-AVAILABLE_METRICS = sorted(METRIC_TO_VIEW.keys())
+AVAILABLE_METRICS = sorted([*METRIC_TO_VIEW, "Detection_probability"])
 
 _METRIC_EPILOG = """\
 Available metrics:
 
-  coverage (MAG-mode only):
+  rarefaction only:
+    Detection_probability (fraction of draws passing both thresholds)
+
+  coverage (contig and MAG):
     Aligned_fraction_percentage, Expected_aligned_fraction,
-    Read_count, Coverage_mean, Coverage_median, Coverage_trimmed_mean,
+    Read_count, Aligned_bases (estimated), Coverage_mean, Coverage_median, Coverage_trimmed_mean,
     RPKM, TPM, Coverage_coefficient_of_variation, Relative_coverage_roughness
 
   misassembly (MAG-mode only):
@@ -114,6 +121,9 @@ def add_export_args(parser):
     """Register CLI arguments for the export subcommand."""
     import argparse
 
+    parser.add_argument("--diagnose", "-diagnose", action="store_true",
+                        help="Report SQL, matrix, rarefaction and TSV timings, throughput, scratch space and peak memory on stderr.")
+    rarefaction.add_rarefaction_args(parser)
     parser.formatter_class = argparse.RawDescriptionHelpFormatter
     parser.epilog = _METRIC_EPILOG
     parser.add_argument('-d', '--db', required=True, help='Path to DuckDB database')
@@ -132,8 +142,10 @@ def add_export_args(parser):
 
 def run_export(args):
     """Export a metric as a contig × sample (or MAG × sample) TSV matrix. Returns 0 on success, 2 on error."""
+    diagnose = getattr(args, "diagnose", False)
     metric = args.metric
-    contig_view, sql_column, mag_view = METRIC_TO_VIEW[metric]
+    if diagnose:
+        print(f"[diagnose] Export {metric}, view {getattr(args, 'view', 'contig')}", file=sys.stderr, flush=True)
     view_mode = getattr(args, 'view', 'contig')
 
     try:
@@ -143,6 +155,18 @@ def run_export(args):
         return 2
 
     try:
+        if Path(args.output).resolve() == Path(args.db).resolve() or (
+                Path(args.output).exists() and os.path.samefile(args.output, args.db)):
+            raise ValueError("Output must be different from the input database")
+        for unit in rarefaction.UNITS:
+            target = getattr(args, f"rarefy_{unit}", None)
+            if target is not None:
+                return rarefaction.export_rarefied(conn, args, unit, target)
+        if metric == "Detection_probability" or any(getattr(args, option, None) is not None
+               for option in ("seed", "replicates", "min_aligned_fraction", "min_coverage_depth")):
+            raise ValueError("Detection_probability, seed, replicates and threshold options require a --rarefy-reads, --rarefy-bases or --rarefy-pairs target")
+
+        contig_view, sql_column, mag_view = METRIC_TO_VIEW[metric]
         if view_mode == 'mag':
             if mag_view is None:
                 print(
@@ -178,55 +202,15 @@ def run_export(args):
             )
             return 2
 
-        rows = conn.execute(
-            f"SELECT {entity_col}, Sample_name, {sql_column} "
-            f"FROM {view_name} ORDER BY {entity_col}, Sample_name"
-        ).fetchall()
+        if metric == "Aligned_bases":
+            sql_column = f"CAST(round(Coverage_mean * {entity_label}_length) AS BIGINT)"
+            view_name = f"{view_name} JOIN {entity_label} USING ({entity_col})"
+        from thebigbam_rs import export_matrix
 
-        # Build presence matrix from view data
-        matrix = {}
-        for entity, sample, value in rows:
-            matrix[(entity, sample)] = value
-
-        # Determine fill value ('' for string metrics, 0 for numeric)
-        first_value = next((v for _, _, v in rows if v is not None), None)
-        na_fill = '' if isinstance(first_value, str) else 0
-
-        # Fetch all known entities from base table, including those with zero coverage
-        if view_mode == 'mag':
-            entities = [r[0] for r in conn.execute(
-                "SELECT MAG_name FROM MAG ORDER BY MAG_name"
-            ).fetchall()]
-        else:
-            entities = [r[0] for r in conn.execute(
-                "SELECT Contig_name FROM Contig ORDER BY Contig_name"
-            ).fetchall()]
-
-        # Fetch all known samples, including those written with zero coverage
-        samples = [r[0] for r in conn.execute(
-            "SELECT Sample_name FROM Sample ORDER BY Sample_name"
-        ).fetchall()]
-
-        # Fallback: if base tables are empty use whatever the view returned
-        if not entities:
-            entities = list(dict.fromkeys(e for e, _, _ in rows))
-        if not samples:
-            samples = list(dict.fromkeys(s for _, s, _ in rows))
-
-        if not entities and not samples:
-            print(f"No data found for metric '{metric}'.", file=sys.stderr, flush=True)
-            return 2
-
-        with open(args.output, 'w', newline='') as fh:
-            writer = csv.writer(fh, delimiter='\t')
-            writer.writerow([entity_label] + samples)
-            for entity in entities:
-                row = [entity] + [
-                    matrix.get((entity, s), na_fill) for s in samples
-                ]
-                writer.writerow(row)
-
-        print(f"Exported '{metric}' ({len(entities)} {entity_label.lower()}s x {len(samples)} samples) to {args.output}", flush=True)
+        entities, samples = export_matrix(
+            os.fspath(args.db), os.fspath(args.output), view_mode == "mag", view_name, sql_column, diagnose
+        )
+        print(f"Exported '{metric}' ({entities} {entity_label.lower()}s x {samples} samples) to {args.output}", flush=True)
         return 0
 
     except Exception as e:
@@ -234,3 +218,12 @@ def run_export(args):
         return 2
     finally:
         conn.close()
+        if diagnose:
+            try:
+                import resource
+                peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                mib = peak / (1024**2 if sys.platform == "darwin" else 1024)
+                usage = f"{mib:.1f} MiB"
+            except (ImportError, OSError, AttributeError):
+                usage = "unavailable"
+            print(f"[diagnose] Process peak RSS {usage}", file=sys.stderr, flush=True)

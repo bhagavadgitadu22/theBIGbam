@@ -30,6 +30,7 @@ from thebigbam.database.blob_decoder import (
     get_blob_scale,
     get_chunk_size,
 )
+from thebigbam.database.diagnostics import stage
 
 _BASE_COLUMNS = [
     "sample_name",
@@ -147,23 +148,23 @@ def _resolve_feature_ids(conn):
 
 def _prefetch_batch_features(conn, sample_id, contig_id_batch, id_to_name):
     """Prefetch all feature blob data for a batch of contigs in 2 SQL queries."""
-    placeholders = ",".join("?" * len(contig_id_batch))
-    params = [sample_id] + list(contig_id_batch)
+    params = [sample_id, contig_id_batch, list(id_to_name)]
+    where = "Sample_id=? AND Contig_id IN (SELECT unnest(?)) AND Feature_id IN (SELECT unnest(?))"
 
     zoom_by_contig = defaultdict(dict)
     for row in conn.execute(
-        f"SELECT Contig_id, Feature_id, Zoom_data FROM Feature_blob "
-        f"WHERE Sample_id=? AND Contig_id IN ({placeholders})",
+        f"SELECT Contig_id, Feature_id FROM Feature_blob "
+        f"WHERE {where}",
         params,
     ).fetchall():
-        contig_id, fid, zoom = row
+        contig_id, fid = row
         if fid in id_to_name:
-            zoom_by_contig[contig_id][fid] = bytes(zoom)
+            zoom_by_contig[contig_id][fid] = True
 
     chunks_by_contig = defaultdict(lambda: defaultdict(list))
     for row in conn.execute(
         f"SELECT Contig_id, Feature_id, Chunk_idx, Data FROM Feature_blob_chunk "
-        f"WHERE Sample_id=? AND Contig_id IN ({placeholders}) "
+        f"WHERE {where} "
         f"ORDER BY Contig_id, Feature_id, Chunk_idx",
         params,
     ).fetchall():
@@ -174,11 +175,10 @@ def _prefetch_batch_features(conn, sample_id, contig_id_batch, id_to_name):
     return zoom_by_contig, chunks_by_contig
 
 
-def _decode_contig_features(conn, contig_id, contig_length, zoom_by_contig, chunks_by_contig, id_to_name, name_to_id):
+def _decode_contig_features(conn, contig_id, contig_length, zoom_by_contig, chunks_by_contig, chunk_sz, name_to_id):
     """Decode all features for one contig from prefetched data."""
     zoom_map = zoom_by_contig.get(contig_id, {})
     chunks_map = chunks_by_contig.get(contig_id, {})
-    chunk_sz = get_chunk_size(conn)
 
     result = {}
 
@@ -207,137 +207,69 @@ def _decode_contig_features(conn, contig_id, contig_length, zoom_by_contig, chun
     return result
 
 
-# ============================================================================
-# Sparse feature helpers
-# ============================================================================
+def _gene_stats(features, genes):
+    from thebigbam_rs import cds_mapping_stats
 
-def _sparse_stats(sparse_dict, start_0, end_0):
-    x = sparse_dict["x"]
-    if len(x) == 0:
-        return 0, 0
-    mask = (x >= start_0) & (x < end_0)
-    count = int(np.sum(mask))
-    if count == 0:
-        return 0, 0
-    return count, round(float(np.sum(sparse_dict["y"][mask])), 4)
+    spans = [(start - 1, end) for start, end, *_ in genes]
+    tracks = [(features[name]["x"].tolist(), features[name]["y"].tolist()) for name in _SPARSE_FEATURE_NAMES]
+    codes = {"Synonymous": 1, "Non-synonymous": 2}
+    categories = bytes(codes.get(c, 0) for c in features["mismatches"].get("codon_category", ()))
+    return cds_mapping_stats(spans, features["primary_reads"].tobytes(),
+                             features["secondary_reads"].tobytes(), tracks, categories)
 
 
-def _mismatch_stats(mm_dict, start_0, end_0):
-    x = mm_dict["x"]
-    if len(x) == 0:
-        return 0, 0, 0, 0, 0, 0
-
-    mask = (x >= start_0) & (x < end_0)
-    total_pos = int(np.sum(mask))
-    if total_pos == 0:
-        return 0, 0, 0, 0, 0, 0
-
-    total_prev = round(float(np.sum(mm_dict["y"][mask])), 4)
-
-    cats = mm_dict.get("codon_category")
-    if cats is None:
-        return total_pos, total_prev, 0, 0, 0, 0
-
-    cat_arr = np.array(cats) if not isinstance(cats, np.ndarray) else cats
-    syn_mask = mask & (cat_arr == "Synonymous")
-    nonsyn_mask = mask & (cat_arr == "Non-synonymous")
-    syn_pos = int(np.sum(syn_mask))
-    syn_prev = round(float(np.sum(mm_dict["y"][syn_mask])), 4) if syn_pos else 0
-    nonsyn_pos = int(np.sum(nonsyn_mask))
-    nonsyn_prev = round(float(np.sum(mm_dict["y"][nonsyn_mask])), 4) if nonsyn_pos else 0
-
-    return total_pos, total_prev, syn_pos, syn_prev, nonsyn_pos, nonsyn_prev
-
-
-# ============================================================================
-# Gene naming
-# ============================================================================
-
-def _build_gene_names(genes, contig_info):
-    """Assign <contig_name>_tbb_<N> names to CDS features, numbered per contig by Start."""
-    counter = defaultdict(int)
-    names = []
-    for g in genes:
-        contig_id = g[0]
-        contig_name = contig_info[contig_id][0]
-        counter[contig_id] += 1
-        names.append(f"{contig_name}_tbb_{counter[contig_id]}")
-    return names
-
-
-# ============================================================================
-# Main processing
-# ============================================================================
-
-def process_sample(conn, sample_id, sample_name, contig_info, cov_map, af_map,
-                   id_to_name, name_to_id, genes_by_contig, gene_names_by_contig,
-                   include_mag=False, contig_to_mag=None, mag_cov_map=None,
-                   mag_id_to_name=None):
-    """Process all CDS for one sample. Yields row tuples."""
-    contig_ids = [cid for cid in cov_map if cid in genes_by_contig]
-    if not contig_ids:
-        return
-
-    for batch_start in range(0, len(contig_ids), CONTIG_BATCH_SIZE):
-        batch = contig_ids[batch_start:batch_start + CONTIG_BATCH_SIZE]
+def process_sample(conn, sample_id, sample_name, references, id_to_name, name_to_id,
+                   include_mag, has_sites, codons):
+    """Fetch annotations and requested feature chunks for one reference batch at a time."""
+    chunk_sz = get_chunk_size(conn)
+    for offset in range(0, len(references), CONTIG_BATCH_SIZE):
+        group = references[offset:offset + CONTIG_BATCH_SIZE]
+        batch = [r[0] for r in group]
+        sites = "S_sites, N_sites" if has_sites else "Nucleotide_sequence"
+        genes = defaultdict(list)
+        for cid, start, end, *fields in conn.execute(f"""
+            SELECT Contig_id, "Start", "End", {sites} FROM Contig_annotation
+            WHERE "Type"='CDS' AND Contig_id IN (SELECT unnest(?))
+            ORDER BY Contig_id, "Start"
+        """, [batch]).fetchall():
+            if not has_sites:
+                fields = _compute_sn_sites(fields[0], codons) if fields[0] else (None, None)
+            genes[cid].append((start, end, *fields))
+        if not genes:
+            continue
         zoom_by_contig, chunks_by_contig = _prefetch_batch_features(
-            conn, sample_id, batch, id_to_name
+            conn, sample_id, list(genes), id_to_name
         )
-
-        for contig_id in batch:
-            contig_name, contig_length, _ = contig_info[contig_id]
-            contig_cov_tmean = cov_map[contig_id]
-            contig_af = af_map[contig_id]
-
-            mag_name = ""
-            mag_af = None
-            mag_cov_tmean = None
-            if include_mag and contig_to_mag:
-                mag_id = contig_to_mag.get(contig_id)
-                if mag_id is not None:
-                    mag_name = (mag_id_to_name or {}).get(mag_id, "")
-                    if mag_cov_map:
-                        mag_af, mag_cov_tmean = mag_cov_map.get((mag_id, sample_id), (None, None))
-
+        for contig_id, contig_name, contig_length, contig_af, contig_cov_tmean, *mag in group:
+            if contig_id not in genes:
+                continue
+            if include_mag:
+                mag_name, mag_af, mag_cov_tmean = mag
             features = _decode_contig_features(
                 conn, contig_id, contig_length, zoom_by_contig, chunks_by_contig,
-                id_to_name, name_to_id
+                chunk_sz, name_to_id
             )
 
-            gene_names = gene_names_by_contig.get(contig_id, [])
-            contig_genes = genes_by_contig[contig_id]
-
-            for idx, g in enumerate(contig_genes):
-                gene_start, gene_end = g[1], g[2]
-                s_sites, n_sites = g[4], g[5]
-                gene_name = gene_names[idx] if idx < len(gene_names) else ""
-
-                s0 = gene_start - 1
-                e0 = gene_end
-
-                gene_slice = features["primary_reads"][s0:e0]
-                gene_cov_med = float(np.median(gene_slice))
-                gene_af = round(float(np.count_nonzero(gene_slice) / len(gene_slice) * 100), 2) if len(gene_slice) > 0 else 0
-                gene_sec_med = float(np.median(features["secondary_reads"][s0:e0]))
+            contig_genes = genes[contig_id]
+            stats = _gene_stats(features, contig_genes)
+            for idx, (gene, stat) in enumerate(zip(contig_genes, stats, strict=True), 1):
+                start, end, s_sites, n_sites = gene
+                gene_name = f"{contig_name}_tbb_{idx}"
+                gene_cov_med, gene_sec_med, covered, bins = stat
+                gene_af = round(covered / (end - start + 1) * 100, 2) if end >= start else 0
+                ((total_pos, total_prev), (syn_pos, syn_prev), (nonsyn_pos, nonsyn_prev),
+                 (ins_pos, ins_prev), (del_pos, del_prev), (lc_pos, lc_prev), (rc_pos, rc_prev)) = [
+                    (count, round(value, 4) if count else 0) for count, value in bins
+                ]
 
                 coverage_ratio = 0
                 if contig_cov_tmean is not None and contig_cov_tmean > 0:
                     coverage_ratio = round(gene_cov_med / contig_cov_tmean, 4)
 
-                mm = _mismatch_stats(features["mismatches"], s0, e0)
-                total_pos, total_prev = mm[0], mm[1]
-                syn_pos, syn_prev = mm[2], mm[3]
-                nonsyn_pos, nonsyn_prev = mm[4], mm[5]
-
                 dnds = 0
                 if (syn_prev and nonsyn_prev
                         and syn_prev > 0 and n_sites and s_sites):
                     dnds = round((nonsyn_prev * s_sites) / (syn_prev * n_sites), 4)
-
-                ins_pos, ins_prev = _sparse_stats(features["insertions"], s0, e0)
-                del_pos, del_prev = _sparse_stats(features["deletions"], s0, e0)
-                lc_pos, lc_prev = _sparse_stats(features["left_clippings"], s0, e0)
-                rc_pos, rc_prev = _sparse_stats(features["right_clippings"], s0, e0)
 
                 row = [
                     sample_name,
@@ -465,10 +397,6 @@ def run(args):
 
     from thebigbam.database.database_getters import is_mag_mode
     include_mag = False
-    contig_to_mag = {}
-    mag_id_to_name = {}
-    mag_cov_map = {}
-
     if view_mode == "mag":
         if not is_mag_mode(conn):
             print(
@@ -485,24 +413,6 @@ def run(args):
             )
             sys.exit(1)
         include_mag = True
-        contig_to_mag = {
-            r[0]: r[1] for r in conn.execute(
-                "SELECT Contig_id, MAG_id FROM MAG_contigs_association"
-            ).fetchall()
-        }
-        mag_id_to_name = {
-            r[0]: r[1] for r in conn.execute(
-                "SELECT MAG_id, MAG_name FROM MAG"
-            ).fetchall()
-        }
-        mag_cov_map = {
-            (r[0], r[1]): (r[2] / _s_af, r[3] / _s_tm)
-            for r in conn.execute(
-                "SELECT MAG_id, Sample_id, Aligned_fraction_percentage, "
-                "Coverage_trimmed_mean FROM MAG_coverage"
-            ).fetchall()
-        }
-
     if not _table_exists(conn, "Contig_annotation"):
         print("Error: No Contig_annotation table. Run annotation first.", file=sys.stderr, flush=True)
         sys.exit(1)
@@ -518,63 +428,27 @@ def run(args):
         print("Error: No samples found in database.", file=sys.stderr, flush=True)
         sys.exit(1)
 
-    contigs = conn.execute(
-        "SELECT Contig_id, Contig_name, Contig_length, GC_mean FROM Contig ORDER BY Contig_id"
-    ).fetchall()
-    contig_info = {r[0]: (r[1], r[2], r[3]) for r in contigs}
-
     id_to_name, name_to_id = _resolve_feature_ids(conn)
-    codon_to_aa = {r[0]: r[1] for r in conn.execute(
-        "SELECT Codon, AminoAcid FROM Codon_table"
-    ).fetchall()}
-    has_sn_sites = _column_exists(conn, "Contig_annotation", "S_sites")
+    has_sites = _column_exists(conn, "Contig_annotation", "S_sites")
+    codons = {} if has_sites else dict(conn.execute("SELECT Codon, AminoAcid FROM Codon_table").fetchall())
     has_coverage = _table_exists(conn, "Coverage")
-
-    # Fetch all CDS ordered by contig, start
-    all_contig_ids = ",".join(str(c) for c in contig_info.keys())
-    if has_sn_sites:
-        all_genes = conn.execute(
-            f"""
-            SELECT ca.Contig_id, ca."Start", ca."End", ca."End" - ca."Start" + 1,
-                   ca.S_sites, ca.N_sites
-            FROM Contig_annotation ca
-            WHERE ca.Contig_id IN ({all_contig_ids}) AND ca."Type" = 'CDS'
-            ORDER BY ca.Contig_id, ca."Start"
-            """
-        ).fetchall()
-    else:
-        raw = conn.execute(
-            f"""
-            SELECT ca.Contig_id, ca."Start", ca."End", ca."End" - ca."Start" + 1,
-                   ca.Nucleotide_sequence
-            FROM Contig_annotation ca
-            WHERE ca.Contig_id IN ({all_contig_ids}) AND ca."Type" = 'CDS'
-            ORDER BY ca.Contig_id, ca."Start"
-            """
-        ).fetchall()
-        all_genes = []
-        for r in raw:
-            nuc_seq = r[4]
-            if nuc_seq:
-                s, n = _compute_sn_sites(nuc_seq, codon_to_aa)
-            else:
-                s, n = None, None
-            all_genes.append((r[0], r[1], r[2], r[3], s, n))
-
-    # Build gene names and group by contig
-    gene_names = _build_gene_names(all_genes, contig_info)
-    genes_by_contig = defaultdict(list)
-    gene_names_by_contig = defaultdict(list)
-    for i, g in enumerate(all_genes):
-        genes_by_contig[g[0]].append(g)
-        gene_names_by_contig[g[0]].append(gene_names[i])
-
-    print(
-        f"Processing {len(samples)} sample(s), "
-        f"{len(name_to_id)} feature(s), "
-        f"{len(all_genes)} CDS...",
-        file=sys.stderr, flush=True,
-    )
+    print(f"Processing {len(samples)} sample(s), {len(name_to_id)} feature(s)...", file=sys.stderr, flush=True)
+    # Only load qualifying references for the current sample. Keep uncovered
+    # MAG members without a coverage record out of the per-sample report.
+    extra, joins, level = "", "", "p"
+    if include_mag:
+        extra = f", m.MAG_name, g.Aligned_fraction_percentage / {_s_af}, g.Coverage_trimmed_mean / {_s_tm}"
+        joins = """JOIN MAG_contigs_association a ON a.Contig_id=p.Contig_id
+                   JOIN MAG m ON m.MAG_id=a.MAG_id
+                   JOIN MAG_coverage g ON g.MAG_id=m.MAG_id AND g.Sample_id=p.Sample_id"""
+        level = "g"
+    query = f"""
+        SELECT p.Contig_id, c.Contig_name, c.Contig_length,
+               p.Aligned_fraction_percentage / {_s_af}, p.Coverage_trimmed_mean / {_s_tm} {extra}
+        FROM Coverage p JOIN Contig c USING(Contig_id) {joins}
+        WHERE p.Sample_id=? AND {level}.Aligned_fraction_percentage >= ?
+          AND {level}.Coverage_trimmed_mean >= ? ORDER BY p.Contig_id
+    """
     filter_level = "MAG" if view_mode == "mag" else "contig"
     print(
         f"Filters (at {filter_level} level): aligned_fraction >= {args.min_aligned_fraction}%, "
@@ -594,66 +468,13 @@ def run(args):
         writer.writerow(columns)
 
         for sample_id, sample_name in samples:
-            if view_mode == "mag":
-                # Filter at MAG level, then include all contigs of qualifying MAGs
-                qualifying_mag_ids = set()
-                for (mag_id, sid), (mag_af, mag_tm) in mag_cov_map.items():
-                    if sid != sample_id:
-                        continue
-                    if mag_af * _s_af >= af_threshold and mag_tm * _s_tm >= cov_threshold:
-                        qualifying_mag_ids.add(mag_id)
-
-                qualifying_contig_ids = [
-                    cid for cid, mid in contig_to_mag.items()
-                    if mid in qualifying_mag_ids
-                ]
-
-                # Fetch contig-level coverage (unfiltered) for informational columns
-                af_map = {}
-                cov_map = {}
-                if has_coverage and qualifying_contig_ids:
-                    placeholders = ",".join("?" * len(qualifying_contig_ids))
-                    rows = conn.execute(
-                        f"""
-                        SELECT Contig_id, Aligned_fraction_percentage / {_s_af},
-                               Coverage_trimmed_mean / {_s_tm}
-                        FROM Coverage
-                        WHERE Sample_id = ? AND Contig_id IN ({placeholders})
-                        """,
-                        [sample_id] + qualifying_contig_ids,
-                    ).fetchall()
-                    af_map = {r[0]: r[1] for r in rows}
-                    cov_map = {r[0]: r[2] for r in rows}
-
-            else:
-                # Filter at contig level (default)
-                if has_coverage:
-                    qualifying = conn.execute(
-                        f"""
-                        SELECT Contig_id, Aligned_fraction_percentage / {_s_af},
-                               Coverage_trimmed_mean / {_s_tm}
-                        FROM Coverage
-                        WHERE Sample_id = ?
-                          AND Aligned_fraction_percentage >= ?
-                          AND Coverage_trimmed_mean >= ?
-                        """,
-                        [sample_id, af_threshold, cov_threshold],
-                    ).fetchall()
-                else:
-                    qualifying = []
-
-                af_map = {r[0]: r[1] for r in qualifying}
-                cov_map = {r[0]: r[2] for r in qualifying}
-
-            sample_rows = 0
-            for row in process_sample(
-                conn, sample_id, sample_name, contig_info, cov_map, af_map,
-                id_to_name, name_to_id, genes_by_contig, gene_names_by_contig,
-                include_mag=include_mag, contig_to_mag=contig_to_mag,
-                mag_cov_map=mag_cov_map, mag_id_to_name=mag_id_to_name,
-            ):
-                writer.writerow(row)
-                sample_rows += 1
+            with stage(getattr(args, "diagnose", False), f"CDS mapping for {sample_name}"):
+                references = conn.execute(query, [sample_id, af_threshold, cov_threshold]).fetchall() if has_coverage else []
+                sample_rows = 0
+                for row in process_sample(conn, sample_id, sample_name, references, id_to_name,
+                                          name_to_id, include_mag, has_sites, codons):
+                    writer.writerow(row)
+                    sample_rows += 1
 
             total_rows += sample_rows
             print(f"  Done: {sample_name} ({sample_rows} CDS)", file=sys.stderr, flush=True)

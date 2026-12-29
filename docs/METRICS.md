@@ -68,6 +68,8 @@ All qualifiers extracted from the annotation files during the calculate operatio
 | ---------------------- | ------------------------------------------------------------------------------------------------- |
 | Sequencing_type        | Type of sequencing technology used for the sample (long, paired-short, single-short)              |
 | Number_of_reads        | Total number of sequencing reads generated for the sample                                         |
+| Number_of_bases        | Total number of sequencing bases generated for the sample                                         |
+| Number_of_pairs        | Total number of proper pairs                                                                      |
 | Number_of_mapped_reads | Number of sequencing reads that successfully map to the contigs kept by theBIGbam for this sample |
 | Circular mapping       | Whether the mapping of this samples was done using the circular done of theBIGbam or not          |
 
