@@ -14,14 +14,27 @@ use crate::processing_phage_packaging::{is_valid_terminal_repeat, PhageTerminiCo
 type SearchResult = std::result::Result<Arc<Vec<RepeatsData>>, String>;
 type CachedSearch = Arc<OnceLock<SearchResult>>;
 
-/// Shared across samples. OnceLock avoids duplicate subprocesses for a contig
-/// when several samples reach it concurrently. Empty successful results are cached.
 #[derive(Default, Clone)]
-pub struct TerminalTimings { pub search_ns: u64, pub dna_ns: u64, pub wait_ns: u64, pub parse_ns: u64 }
-impl TerminalTimings {
-    fn add(&mut self, other: &Self) { self.search_ns += other.search_ns; self.dna_ns += other.dna_ns; self.wait_ns += other.wait_ns; self.parse_ns += other.parse_ns; }
+pub struct TerminalTimings {
+    pub search_ns: u64,
+    pub dna_ns: u64,
+    pub wait_ns: u64,
+    pub evidence_ns: u64,
+    pub parse_ns: u64,
 }
 
+impl TerminalTimings {
+    fn add(&mut self, other: &Self) {
+        self.search_ns += other.search_ns;
+        self.dna_ns += other.dna_ns;
+        self.wait_ns += other.wait_ns;
+        self.evidence_ns += other.evidence_ns;
+        self.parse_ns += other.parse_ns;
+    }
+}
+
+/// Shared across samples. OnceLock avoids duplicate subprocesses for a contig
+/// when several samples reach it concurrently. Empty successful results are cached.
 pub struct TerminalRepeatSearch {
     sequences: SequenceStore,
     indices: HashMap<i64, usize>,
@@ -144,7 +157,7 @@ impl TerminalRepeatSearch {
                     let length=self.sequences.reference_length(index)?;
                     Ok(self.sequences.general_repeats(index,name)?.into_iter().filter(|hit|hit.pident>=self.config.min_identity_dtr as f64 && is_valid_terminal_repeat(hit,length,self.config.max_distance_duplication)).collect())
                 })();
-                phases.parse_ns+=started.elapsed().as_nanos() as u64;
+                phases.evidence_ns += started.elapsed().as_nanos() as u64;
                 match loaded {Ok(hits) if assessed || !hits.is_empty()=>return Ok(Arc::new(hits)),Ok(_)=>{},Err(error)=>return Err(error.to_string())}
             }
             if *self.mode.lock().unwrap() != crate::processing::BlastMode::Termini {

@@ -37,6 +37,7 @@ use crate::types::{
 
 mod config;
 mod diagnostics;
+mod database_memory;
 mod inputs;
 mod references;
 mod database_setup;
@@ -450,9 +451,68 @@ mod mag_processing_tests {
         assert!(result.err().unwrap().to_string().contains("injected writer failure"));
     }
 
+    // The fixture covers 35 of 300 bases at depth one, including the absent
+    // member in the denominator. Filtering uses the stored, rounded values.
+    fn fixture_coverage() -> (i32, i32) {
+        let fraction = 35.0 / 300.0;
+        let af = crate::types::get_column_scale("Coverage", "Aligned_fraction_percentage");
+        let mean = crate::types::get_column_scale("Coverage", "Coverage_mean");
+        ((100.0 * fraction * af).round() as i32, (fraction * mean).round() as i32)
+    }
+
+    #[test]
+    fn streamed_mag_oom_aborts_before_the_next_bam() {
+        use super::sample_scheduling::{process, RunData, RunInputs};
+        let (directory, path, _) = fixture();
+        let output = directory.path().join("streamed.db");
+        let contigs: Vec<_> = ["a", "b", "absent"].iter().map(|name| ContigInfo {
+            name: name.to_string(), aliases: vec![], length: 100, sequence: None,
+        }).collect();
+        let writer = DbWriter::create(&output, &contigs, &[], &[], true, true).unwrap();
+        let mags = vec![("mag".into(), vec!["a".into(), "b".into(), "absent".into()])];
+        writer.write_mags(&mags).unwrap();
+        // Fail the streamed writer at sample start. Its original error must
+        // survive the disconnection of the producer's bounded channel.
+        writer.lock_conn().unwrap().execute_batch(
+            "DROP TABLE Sample_processing;
+             CREATE TABLE Sample_processing (
+                Sample_id INTEGER PRIMARY KEY, State VARCHAR NOT NULL, Error VARCHAR,
+                CHECK (CASE WHEN State='processing'
+                    THEN error('Out of Memory Error: simulated MAG failure') ELSE true END)
+             )"
+        ).unwrap();
+        let log = directory.path().join("streamed.log");
+        let inputs = RunInputs {
+            bam_files: &[path, directory.path().join("next_mag_fixture.bam")],
+            contigs: &contigs,
+            flags: ModuleFlags::from_modules(&["Coverage".into()]),
+            config: &config(0.0, 0.0),
+            circularity_map: &HashMap::new(),
+            repeats: &[],
+            output_db: &output,
+            mag_contig_map: &mags,
+            run_start: std::time::Instant::now(),
+            create_indexes: true,
+        };
+        let data = RunData {
+            db_writer: writer,
+            annotations: vec![],
+            timing_file: Some(fs::File::create(&log).unwrap()),
+            pre_timings: Default::default(),
+        };
+        let error = process(inputs, data).err().unwrap().to_string();
+        for expected in ["sample 'reads'", "Starting MAG sample", "simulated MAG failure", "--extend"] {
+            assert!(error.contains(expected), "{error}");
+        }
+        let timing = fs::read_to_string(log).unwrap();
+        assert!(timing.contains("DuckDB memory [before samples]"));
+        assert!(timing.contains("simulated MAG failure"));
+        assert!(!timing.contains("next_mag_fixture"), "{timing}");
+    }
+
     #[test]
     fn streamed_mag_database_matches_collected_database() {
-        for threshold in [0.0, 11.7, 20.0] {
+        for threshold in [0.0, 11.6667, 11.6668, 20.0] {
             let (directory, path, _group) = fixture();
             let contigs: Vec<_> = ["a", "b", "absent"].iter().map(|name| ContigInfo {
                 name: name.to_string(), aliases: vec![], length: 100, sequence: None,
@@ -485,13 +545,8 @@ mod mag_processing_tests {
             assert_eq!(writes.coverage_rows, data.0.len());
             for table in ["Sample", "Coverage", "Misassembly", "Microdiversity", "Side_misassembly",
                 "Topology", "Feature_blob", "Feature_blob_chunk", "MAG_coverage"] {
-                let rows = |writer: &DbWriter| {
-                    let conn = writer.lock_conn().unwrap();
-                    let mut stmt = conn.prepare(&format!("SELECT CAST(to_json(t) AS VARCHAR) AS row FROM {table} t ORDER BY row")).unwrap();
-                    stmt.query_map([], |row| row.get::<_, String>(0)).unwrap()
-                        .collect::<duckdb::Result<Vec<_>>>().unwrap()
-                };
-                assert_eq!(rows(&baseline), rows(&streamed), "table {table}, threshold {threshold}");
+                assert_eq!(crate::db::table_rows(&baseline, table), crate::db::table_rows(&streamed, table),
+                    "table {table}, threshold {threshold}");
             }
         }
     }
@@ -509,8 +564,8 @@ mod mag_processing_tests {
         let flags = ModuleFlags::from_modules(&["Coverage".into()]);
         let result = process_mag_group(&mut bam, &group, SequencingType::ShortSingle, flags,
             &config(0.0, 0.0), false, &[], &HashMap::new(), None).unwrap().unwrap();
-        assert_eq!(result.mag_cov_stats.aligned_fraction_pct_x10, 117);
-        assert_eq!(result.mag_cov_stats.coverage_mean_x10, 1);
+        assert_eq!((result.mag_cov_stats.aligned_fraction_pct_x10, result.mag_cov_stats.coverage_mean_x10),
+            fixture_coverage());
     }
 
     #[test]
@@ -521,10 +576,14 @@ mod mag_processing_tests {
         let baseline = process_mag_group(&mut bam, &group, SequencingType::ShortSingle, flags,
             &config(0.0, 0.0), false, &[], &HashMap::new(), None).unwrap().unwrap();
         assert_eq!(baseline.mag_cov_stats.read_count, 2);
-        assert_eq!(baseline.mag_cov_stats.aligned_fraction_pct_x10, 117); // 35/300 bp -> 11.7%
-        assert_eq!(baseline.mag_cov_stats.coverage_mean_x10, 1); // 35/300 -> 0.1x after rounding
+        assert_eq!((baseline.mag_cov_stats.aligned_fraction_pct_x10, baseline.mag_cov_stats.coverage_mean_x10),
+            fixture_coverage());
         assert!(!baseline.contig_blobs.is_empty());
-        for (af, cov, rejected) in [(11.7, 0.1, false), (11.71, 0.0, true), (0.0, 0.11, true)] {
+        for (af, cov, rejected) in [
+            (11.6667, 0.1167, false),
+            (11.6668, 0.0, true),
+            (0.0, 0.1168, true),
+        ] {
             let result = process_mag_group(&mut bam, &group, SequencingType::ShortSingle, flags,
                 &config(af, cov), false, &[], &HashMap::new(), None).unwrap().unwrap();
             // Thresholds no longer bypass full processing or encoding.

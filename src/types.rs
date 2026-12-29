@@ -65,10 +65,10 @@ impl SequencingType {
     /// # Rust concept - `matches!` macro:
     /// A concise way to check if a value matches a pattern. Equivalent to:
     /// ```rust
-    /// match self {
-    ///     Self::Long => true,
-    ///     _ => false,
-    /// }
+    /// use thebigbam_rs::SequencingType;
+    /// let kind = SequencingType::Long;
+    /// assert_eq!(kind.is_long(), matches!(kind, SequencingType::Long));
+    /// assert!(!SequencingType::ShortPaired.is_long());
     /// ```
     #[inline]
     pub fn is_long(&self) -> bool {
@@ -410,10 +410,14 @@ pub const ASSEMBLYCHECK_FEATURES: &[&str] = &[
 ///
 /// # Rust concept - Iterator chain:
 /// ```rust
-/// VARIABLES.iter()           // Create an iterator over the slice
-///     .find(|v| ...)         // Find first matching element (returns Option)
-///     .map(|v| v.plot_type)  // Transform the found value (if any)
-///     .unwrap_or(...)        // Provide default if None
+/// use thebigbam_rs::{types::get_plot_type, PlotType, VARIABLES};
+/// let feature = "primary_reads";
+/// let plot = VARIABLES.iter()
+///     .find(|v| v.name == feature)
+///     .map(|v| v.plot_type)
+///     .unwrap_or(PlotType::Bars);
+/// assert_eq!(plot, get_plot_type(feature));
+/// assert_eq!(get_plot_type("unknown"), PlotType::Bars);
 /// ```
 /// This is similar to Python's: `next((v.plot_type for v in VARIABLES if v.name == feature), PlotType.Bars)`
 #[inline]
@@ -467,6 +471,7 @@ pub fn get_variable(name: &str) -> Option<&'static VariableConfig> {
 ///
 /// # Example
 /// ```rust
+/// use thebigbam_rs::types::variables_for_module;
 /// for var in variables_for_module("Phage termini") {
 ///     println!("{}: {}", var.name, var.title);
 /// }

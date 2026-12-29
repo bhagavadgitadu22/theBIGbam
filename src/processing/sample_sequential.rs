@@ -1,5 +1,6 @@
 //! Sequential sample orchestration with separate collected-contig and streamed-MAG policies.
 
+use super::database_memory;
 use super::diagnostics::{
     finish_timing_log, get_rss_mb, log_cds_cache, log_sample_cleanup, write_sample_timing,
     PreSampleTimings,
@@ -129,24 +130,43 @@ impl<'a> SequentialRun<'a> {
             sample_memory_name,
             sample_circular,
         };
+        match self.run_sample(&sample) {
+            Err(error) if database_memory::is_oom(&error) => Err(database_memory::abort(
+                &self.db_writer,
+                &sample.sample_memory_name,
+                &format!("{error:#}"),
+                &mut self.timing_file,
+            )),
+            outcome => {
+                database_memory::log(
+                    &self.db_writer,
+                    &sample.sample_memory_name,
+                    &mut self.timing_file,
+                );
+                outcome
+            }
+        }
+    }
+
+    fn run_sample(&mut self, sample: &SampleContext<'_>) -> Result<()> {
         if let Some(lookup) = self.references.mag_member_lookup.as_ref() {
             let outcome = process_mag_sample_streamed(
-                bam_path,
+                sample.bam_path,
                 self.inputs.flags,
                 self.inputs.config,
-                sample_circular,
+                sample.sample_circular,
                 self.inputs.repeats,
                 &self.references.contig_by_name,
                 &self.references.cds_indexes,
                 lookup,
                 &self.db_writer,
             );
-            self.handle_mag(outcome, &sample)?;
-            self.report_diagnostics(&sample);
+            self.handle_mag(outcome, sample)?;
+            self.report_diagnostics(sample);
             return Ok(());
         }
-        if self.process_contig(&sample)? == SampleCompletion::ReportDiagnostics {
-            self.report_diagnostics(&sample);
+        if self.process_contig(sample)? == SampleCompletion::ReportDiagnostics {
+            self.report_diagnostics(sample);
         }
         Ok(())
     }
@@ -180,14 +200,18 @@ impl<'a> SequentialRun<'a> {
     ) -> Result<()> {
         match outcome {
             Ok((result, writes)) => self.handle_mag_success(result, writes, sample)?,
+            Err(error) if database_memory::is_oom(&error) => return Err(error),
             Err(error) => {
                 self.counts.failed += 1;
                 self.counts.processing_time_total += sample.sample_start.elapsed();
                 self.pb.inc(1);
-                let _ = self
-                    .db_writer
-                    .sample_failed(&sample.sample_memory_name, &error.to_string());
-                eprintln!("Error processing {}: {}", sample.bam_path.display(), error);
+                self.db_writer
+                    .sample_failed(&sample.sample_memory_name, &format!("{error:#}"))?;
+                eprintln!(
+                    "Error processing {}: {:#}",
+                    sample.bam_path.display(),
+                    error
+                );
             }
         }
         Ok(())
@@ -307,10 +331,11 @@ impl<'a> SequentialRun<'a> {
             self.references.mag_member_lookup.as_ref(),
         ) {
             Ok(r) => self.handle_contig_success(r, sample),
+            Err(e) if database_memory::is_oom(&e) => Err(e),
             Err(e) => {
                 self.db_writer
-                    .sample_failed(&sample.sample_memory_name, &e.to_string())?;
-                eprintln!("\nError processing {}: {}", sample.bam_path.display(), e);
+                    .sample_failed(&sample.sample_memory_name, &format!("{e:#}"))?;
+                eprintln!("\nError processing {}: {:#}", sample.bam_path.display(), e);
                 self.counts.failed += 1;
                 self.counts.processing_time_total += sample.sample_start.elapsed();
                 let msg = "ERR".to_string();
@@ -440,8 +465,9 @@ impl<'a> SequentialRun<'a> {
             self.inputs.config.min_coverage_depth,
         ) {
             Ok(id) => id,
+            Err(e) if database_memory::is_oom(&e) => return Err(e),
             Err(e) => {
-                eprintln!("\nError inserting sample {}: {}", identity.name, e);
+                eprintln!("\nError inserting sample {}: {:#}", identity.name, e);
                 self.counts.failed += 1;
                 drop(data);
                 log_sample_cleanup(
@@ -518,9 +544,12 @@ impl<'a> SequentialRun<'a> {
             self.inputs.config.enable_timing,
             details,
         ) {
-            eprintln!("\nError writing data for {}: {}", identity.name, e);
+            if database_memory::is_oom(&e) {
+                return Err(e);
+            }
+            eprintln!("\nError writing data for {}: {:#}", identity.name, e);
             self.db_writer
-                .sample_failed(identity.name, &e.to_string())?;
+                .sample_failed(identity.name, &format!("{e:#}"))?;
             self.counts.failed += 1;
         } else {
             self.counts.processed += 1;

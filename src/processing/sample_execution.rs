@@ -41,6 +41,18 @@ struct WorkerContext<'a> {
     stream_error: &'a std::sync::Mutex<Option<anyhow::Error>>,
 }
 
+impl WorkerContext<'_> {
+    fn should_stop(&self) -> bool {
+        let mut failure = self.stream_error.lock().unwrap();
+        if failure.is_none() {
+            // A CDS lookup can fail in another worker. Stop dispatching jobs
+            // as soon as the source reports it, even with a large BAM open.
+            *failure = self.cds_indexes.check_error().err();
+        }
+        failure.is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MagWorkerContext<'a> {
     worker: WorkerContext<'a>,
@@ -81,7 +93,7 @@ fn process_mag_job_group(
     group: &MagJobGroup,
     context: MagWorkerContext<'_>,
 ) -> Option<MagGroupResult> {
-    if context.worker.stream_error.lock().unwrap().is_some() {
+    if context.worker.should_stop() {
         return None;
     }
     let result = match process_mag_group(
@@ -207,7 +219,7 @@ fn process_contig_job(
     context: &WorkerContext<'_>,
 ) -> Option<ContigWorkerResult> {
     let (tid, contig_id, ref_name, ref_length) = job;
-    if context.stream_error.lock().unwrap().is_some() {
+    if context.should_stop() {
         return None;
     }
     let started = context.accum.map(|_| std::time::Instant::now());
@@ -334,6 +346,7 @@ pub(super) fn run(
     mag_member_lookup: Option<&MagMemberLookup>,
     mag_sink: Option<&(dyn Fn(MagStreamMessage) -> Result<()> + Sync)>,
 ) -> Result<SampleProcessResult> {
+    cds_indexes.check_error()?;
     if let Some(search) = &config.terminal_repeats {
         search.check_error()?;
     }

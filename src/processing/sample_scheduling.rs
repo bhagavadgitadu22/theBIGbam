@@ -1,5 +1,6 @@
 //! Sample-mode dispatch and coordination of parallel producers/database consumer.
 
+use super::database_memory::FatalSample;
 use super::diagnostics::{finish_timing_log, timing_log_path, PreSampleTimings};
 use super::sample_preparation::{self, ProgressKind, SampleReferences};
 use super::sample_workers::SampleWorkers;
@@ -101,6 +102,7 @@ struct ParallelRun<'a> {
     start_time: Instant,
     progress: ParallelProgress,
     references: SampleReferences<'a>,
+    fatal: FatalSample,
     tx: SyncSender<SampleResult>,
     writer_handle: JoinHandle<Result<WriterOutcome>>,
     completed_count: AtomicUsize,
@@ -128,6 +130,7 @@ impl<'a> ParallelRun<'a> {
         let failed_count = AtomicUsize::new(0);
         let write_pb = progress.writing.clone();
         let settings = writer_settings(&inputs);
+        let fatal = settings.fatal.clone();
         let references = sample_preparation::prepare_references(
             inputs.contigs,
             &db_writer,
@@ -146,6 +149,7 @@ impl<'a> ParallelRun<'a> {
             start_time,
             progress,
             references,
+            fatal,
             tx,
             writer_handle,
             completed_count,
@@ -163,6 +167,7 @@ impl<'a> ParallelRun<'a> {
             contig_by_name: &self.references.contig_by_name,
             cds_indexes: &self.references.cds_indexes,
             mag_member_lookup: self.references.mag_member_lookup.as_ref(),
+            fatal: &self.fatal,
             tx: &self.tx,
             process_pb: &self.progress.processing,
             is_tty: self.is_tty,
@@ -215,6 +220,7 @@ impl<'a> ParallelRun<'a> {
 
 fn writer_settings(inputs: &RunInputs<'_>) -> Settings {
     Settings {
+        fatal: FatalSample::default(),
         timing_threads: inputs.config.threads,
         enable_timing_writer: inputs.config.enable_timing,
         terminal_repeats_writer: inputs.config.terminal_repeats.clone(),

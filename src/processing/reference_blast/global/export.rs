@@ -94,8 +94,10 @@ impl FastaExport<'_> {
         if self.query.is_none() || self.query_bases >= 32 * 1024 * 1024 || self.query_count >= 512 {
             self.rotate_query()?;
         }
-        writeln!(self.database_fasta, ">c{id}")?;
-        writeln!(self.query.as_mut().unwrap(), ">c{id}")?;
+        // Bare c10000-style IDs are interpreted as accessions by BLAST.
+        // Force local IDs in both FASTAs so query and subject labels round-trip.
+        writeln!(self.database_fasta, ">lcl|c{id}")?;
+        writeln!(self.query.as_mut().unwrap(), ">lcl|c{id}")?;
         for chunk in sequence.as_bytes().chunks(80) {
             self.database_fasta.write_all(chunk)?;
             self.database_fasta.write_all(b"\n")?;

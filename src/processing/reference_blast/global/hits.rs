@@ -14,9 +14,9 @@ pub(super) fn numeric_id(label: &str) -> Result<i64> {
         .strip_prefix("lcl|")
         .unwrap_or(label)
         .strip_prefix('c')
-        .context("Invalid reference BLAST ID")?
+        .with_context(|| format!("Invalid reference BLAST ID: {label:?}"))?
         .parse()
-        .map_err(Into::into)
+        .with_context(|| format!("Invalid reference BLAST ID: {label:?}"))
 }
 
 pub(super) fn import_outputs(
@@ -35,13 +35,19 @@ pub(super) fn import_outputs(
         .collect::<Result<HashMap<_, _>>>()?;
     let mut buffer = HitBuffer::default();
     for path in outputs {
-        for line in BufReader::new(std::fs::File::open(path)?).lines() {
+        for (line_index, line) in BufReader::new(std::fs::File::open(path)?).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
             }
             let fields = line.split('\t').collect::<Vec<_>>();
-            let row = GlobalAlignment::parse(&fields)?;
+            let row = GlobalAlignment::parse(&fields).map_err(|error| {
+                anyhow::anyhow!(
+                    "Parsing reference BLAST output {} at line {}: {error:#}",
+                    path.display(),
+                    line_index + 1
+                )
+            })?;
             if !buffer.push(row, &names)? {
                 continue;
             }

@@ -105,7 +105,7 @@ fn flush_mag_batch(
     let start = std::time::Instant::now();
     {
         let conn = writer.lock_conn()?;
-        writer.write_mag_coverages(&conn, sample_id, &batch.mags)?;
+        writer.write_mag_coverages(&conn, sample_id, &batch.mags).context("Writing MAG coverage")?;
     }
     writes.mag_ns += start.elapsed().as_nanos() as u64;
     writes.coverage_rows += batch.presences.len();
@@ -124,7 +124,7 @@ pub(super) fn process_mag_sample_streamed(
     lookup: &MagMemberLookup,
     writer: &DbWriter,
 ) -> Result<(SampleProcessResult, MagStreamWrites)> {
-    let outcome: Result<(SampleProcessResult, MagStreamWrites)> = thread::scope(|scope| {
+    thread::scope(|scope| {
         let (tx, rx) = sync_channel::<MagStreamMessage>(2);
         let write_handle =
             scope.spawn(move || StreamWriter::new(writer, config, circular)?.run(rx));
@@ -149,16 +149,7 @@ pub(super) fn process_mag_sample_streamed(
             .map_err(|_| anyhow::anyhow!("MAG database writer panicked"))??;
         let result = result?;
         complete_read_counts(writer, result, writes)
-    });
-    if let Err(error) = &outcome {
-        let name = bam_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .replace("_with_MD", "");
-        writer.sample_failed(&name, &error.to_string())?;
-    }
-    outcome
+    })
 }
 
 fn complete_read_counts(
@@ -169,7 +160,7 @@ fn complete_read_counts(
     let id = writes.sample_id.context("MAG stream did not start")?;
     let (total, mapped) = (result.total_reads, result.mapped_reads);
     let start = std::time::Instant::now();
-    writer.update_sample_read_counts(id, total, mapped)?;
+    writer.update_sample_read_counts(id, total, mapped).context("Updating MAG sample read counts")?;
     writes.write_time += start.elapsed();
     Ok((result, writes))
 }
@@ -224,7 +215,8 @@ impl<'a> StreamWriter<'a> {
         let start = std::time::Instant::now();
         let id = self
             .writer
-            .insert_sample(&name, seq_type.as_str(), 0, 0, is_circular)?;
+            .insert_sample(&name, seq_type.as_str(), 0, 0, is_circular)
+            .context("Starting MAG sample")?;
         self.writes.insert_ns = start.elapsed().as_nanos() as u64;
         self.writes.write_time += start.elapsed();
         self.writes.sample_id = Some(id);

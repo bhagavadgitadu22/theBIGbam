@@ -1,13 +1,14 @@
-//! Module-dependent annotation access with a bounded cache of active CDS batches.
-use crate::features::CdsIndex;
-use crate::types::FeatureAnnotation;
-use anyhow::Result;
+//! Load each requested range of CDS annotations once across all workers and samples.
+use crate::features::{CdsIndex, CdsInterval};
+use anyhow::{Context, Result};
 use duckdb::{params, Connection};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::ops::Deref;
-#[cfg(test)]
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+mod spill;
 
 /// DNA is needed only when a mismatch can produce a codon annotation.
 pub(super) fn needs_codon_annotations(
@@ -49,53 +50,111 @@ impl CdsSource for HashMap<i64, CdsIndex> {
         self.get(&id).map(CdsHandle::Borrowed)
     }
 }
-struct Batch {
-    indexes: HashMap<i64, Arc<CdsIndex>>,
-    bytes: usize,
-}
-struct State {
-    batches: HashMap<i64, Batch>,
-    order: VecDeque<i64>,
-    bytes: usize,
-    error: Option<String>,
-    loads:u64, load_ns:u64, oversized_loads:u64,
-}
-pub(super) struct DatabaseCdsSource {
-    state: Option<Mutex<State>>,
-    connection: Option<Mutex<Connection>>,
-}
-impl DatabaseCdsSource {
-    #[cfg(test)]
-    pub fn new(database: &Path, enabled: bool) -> Result<Self> {
-        if !enabled { return Ok(Self { state: None, connection: None }); }
-        Self::from_connection(Connection::open(database)?, enabled)
-    }
 
+const BLOCK_SIZE: i64 = 256;
+const MIB: u64 = 1024 * 1024;
+
+enum Entry {
+    Resident(CdsIndex),
+    Spilled(spill::Location),
+}
+
+type Batch = Vec<(i64, Entry)>;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct CdsStats {
+    pub blocks: usize,
+    pub loads: u64,
+    pub load_ns: u64,
+    pub resident_bytes: u64,
+    pub budget_bytes: u64,
+    pub spill_bytes: u64,
+}
+
+struct Loader {
+    connection: Connection,
+    stats: CdsStats,
+}
+
+#[derive(Default)]
+pub(super) struct DatabaseCdsSource {
+    // Only the directory is eager. Even empty results are published once.
+    blocks: HashMap<i64, OnceLock<Option<Batch>>>,
+    loader: Option<Mutex<Loader>>,
+    file: OnceLock<tempfile::NamedTempFile>,
+    error: OnceLock<String>,
+}
+
+impl DatabaseCdsSource {
     pub fn from_connection(conn: Connection, enabled: bool) -> Result<Self> {
-        if !enabled { return Ok(Self { state: None, connection: None }); }
-        conn.prepare("SELECT Contig_id FROM Contig LIMIT 0")?;
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name='Annotation_sequence')", [], |r| r.get(0))?;
-        if !exists {
-            return Ok(Self { state: None, connection:None });
+        if !enabled {
+            return Ok(Self::default());
         }
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name='Annotation_sequence')",
+            [], |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Self::default());
+        }
+
+        // Limit retained CDS payloads to 1/16 of remaining job memory (at most 16 GiB).
+        // The block directory and one offset per spilled contig remain in memory.
+        let total_mib = crate::db::detect_available_memory_gb().0 * 1024;
+        let available_mib = total_mib.saturating_sub(super::diagnostics::get_rss_mb() as u64);
+        let budget_bytes = (available_mib / 16).min(16 * 1024) * MIB;
+        let blocks = conn
+            .prepare(
+                "SELECT DISTINCT ((Contig_id::BIGINT - 1) // ?) FROM Contig_annotation_core
+                 WHERE \"Type\"='CDS' AND Contig_id IS NOT NULL",
+            )?
+            .query_map([BLOCK_SIZE], |r| Ok((r.get::<_, i64>(0)?, OnceLock::new())))?
+            .collect::<duckdb::Result<HashMap<_, _>>>()?;
+        let block_count = blocks.len();
         Ok(Self {
-            connection: Some(Mutex::new(conn)),
-            state: Some(Mutex::new(State {
-                batches: HashMap::new(),
-                order: VecDeque::new(),
-                bytes: 0,
-                error: None, loads:0,load_ns:0,oversized_loads:0,
+            blocks,
+            loader: Some(Mutex::new(Loader {
+                connection: conn,
+                stats: CdsStats {
+                    blocks: block_count,
+                    budget_bytes,
+                    ..Default::default()
+                },
             })),
+            ..Self::default()
         })
     }
-    pub(super) fn diagnostics(&self)->(u64,u64,u64,usize) {
-        match &self.state {Some(state)=>{let state=state.lock().unwrap();(state.loads,state.load_ns,state.oversized_loads,state.bytes)},None=>(0,0,0,0)}
+
+    pub(super) fn diagnostics(&self) -> CdsStats {
+        self.loader
+            .as_ref()
+            .map(|loader| loader.lock().unwrap().stats)
+            .unwrap_or_default()
     }
-    fn load(conn: &Connection, block: i64, requested_id:i64) -> Result<Batch> {
-        // Contig IDs are assigned in import order. Loading a modest ID range
-        // amortizes queries while avoiding a global DNA index.
-        let first = block * 256 + 1;
-        let mut stmt = conn.prepare(
+
+    fn load(&self, block: i64) -> Option<Batch> {
+        let mut loader = self.loader.as_ref()?.lock().unwrap();
+        if self.error.get().is_some() {
+            return None;
+        }
+        let start = std::time::Instant::now();
+        let first = block * BLOCK_SIZE + 1;
+        let result = self.read_batch(&mut loader, first);
+        loader.stats.loads += 1;
+        loader.stats.load_ns += start.elapsed().as_nanos() as u64;
+        match result {
+            Ok(batch) => Some(batch),
+            Err(error) => {
+                let _ = self.error.set(format!(
+                    "Loading CDS batch starting at contig {first}: {error:#}"
+                ));
+                None
+            }
+        }
+    }
+
+    fn read_batch(&self, loader: &mut Loader, first: i64) -> Result<Batch> {
+        let mut stmt = loader.connection.prepare_cached(
             "WITH candidates AS MATERIALIZED (
                 SELECT Annotation_id, Contig_id, \"Start\", \"End\", Strand
                 FROM Contig_annotation_core
@@ -107,162 +166,100 @@ impl DatabaseCdsSource {
                 WHERE Annotation_id BETWEEN (SELECT min(Annotation_id) FROM candidates)
                                         AND (SELECT max(Annotation_id) FROM candidates)
              ) aseq USING (Annotation_id)
-             WHERE aseq.Nucleotide_sequence IS NOT NULL ORDER BY ca.Annotation_id",
+             WHERE aseq.Nucleotide_sequence IS NOT NULL
+             ORDER BY ca.Contig_id, ca.\"Start\", ca.Annotation_id",
         )?;
-        let rows = stmt.query_map(params![first, first + 255], |r| {
-            Ok(FeatureAnnotation {
-                contig_id: r.get(0)?,
-                start: r.get(1)?,
-                end: r.get(2)?,
-                strand: r.get(3)?,
-                feature_type: "CDS".into(),
-                nucleotide_sequence: r.get(4)?,
-                qualifiers: HashMap::new(),
-                protein_sequence: None,
-                segments: vec![],
-                parent_key: None,
-                self_key: None,
-            })
+        let rows = stmt.query_map(params![first, first + BLOCK_SIZE - 1], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                CdsInterval {
+                    start: r.get(1)?,
+                    end: r.get(2)?,
+                    strand: r.get(3)?,
+                    nucleotide_sequence: r.get(4)?,
+                },
+            ))
         })?;
-        let mut indexes:HashMap<i64,CdsIndex>=HashMap::new();
-        let mut oversized=false;
-        let mut sequence_bytes=0usize;
-        for row in rows {
-            let annotation=row?;
-            if oversized && annotation.contig_id!=requested_id {continue;}
-            sequence_bytes+=annotation.nucleotide_sequence.as_ref().map_or(0,|sequence|sequence.capacity())+std::mem::size_of::<crate::features::CdsInterval>();
-            indexes.entry(annotation.contig_id).or_insert_with(CdsIndex::empty).push_annotation(annotation);
-            if !oversized && sequence_bytes>128*1024*1024 {
-                // Stop accumulating unrelated DNA as soon as the batch budget
-                // is crossed. Only the requested contig remains live.
-                indexes.retain(|id,_|*id==requested_id);
-                oversized=true;
+        let mut rows = rows.peekable();
+        let mut batch = Vec::new();
+        let mut writer = None;
+        let stats = &mut loader.stats;
+        while let Some(row) = rows.next() {
+            let (id, first_interval) = row?;
+            let mut intervals = vec![first_interval];
+            while matches!(rows.peek(), Some(Ok((next, _))) if *next == id) {
+                intervals.push(rows.next().unwrap()?.1);
             }
+            let bytes = (intervals.capacity() * std::mem::size_of::<CdsInterval>()
+                + intervals
+                    .iter()
+                    .map(|i| i.nucleotide_sequence.capacity())
+                    .sum::<usize>()) as u64;
+            let entry = if stats.resident_bytes + bytes <= stats.budget_bytes {
+                stats.resident_bytes += bytes;
+                Entry::Resident(CdsIndex::from_sorted_intervals(intervals))
+            } else {
+                // The loader mutex serializes file creation and appends. Published
+                // ranges are immutable, so readers never need that mutex.
+                if self.file.get().is_none() {
+                    let dir = loader
+                        .connection
+                        .path()
+                        .and_then(Path::parent)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let file = tempfile::Builder::new()
+                        .prefix(".thebigbam-cds-")
+                        .tempfile_in(dir)
+                        .context("Creating temporary CDS file beside the output database")?;
+                    self.file.set(file).unwrap();
+                }
+                let out = writer
+                    .get_or_insert_with(|| BufWriter::new(self.file.get().unwrap().as_file()));
+                Entry::Spilled(spill::append(out, &mut stats.spill_bytes, &intervals)?)
+            };
+            batch.push((id, entry));
         }
-        for index in indexes.values_mut() {index.sort_intervals();}
-        let indexes=indexes.into_iter().map(|(id,index)|(id,Arc::new(index))).collect::<HashMap<_,_>>();
-        let bytes=indexes.values().map(|index|index.estimated_bytes()).sum::<usize>()+indexes.capacity()*64;
-        // A partial block must never be cached as if all contigs were assessed.
-        let bytes=if oversized {usize::MAX} else {bytes};
-        Ok(Batch { indexes, bytes })
+        if let Some(mut writer) = writer {
+            writer.flush().context("Flushing temporary CDS data")?;
+        }
+        Ok(batch)
     }
 }
+
 impl CdsSource for DatabaseCdsSource {
     fn lookup(&self, id: i64) -> Option<CdsHandle<'_>> {
-        let state = self.state.as_ref()?;
-        let block=(id-1)/256;
-        {
-            let state=state.lock().unwrap();
-            if state.error.is_some() {return None;}
-            if let Some(batch)=state.batches.get(&block) {return batch.indexes.get(&id).cloned().map(CdsHandle::Owned);}
+        if self.error.get().is_some() {
+            return None;
         }
-        // Cache hits remain available while the independent SQL lock is held.
-        let connection=self.connection.as_ref()?.lock().unwrap();
-        {
-            let state=state.lock().unwrap();
-            if state.error.is_some() {return None;}
-            if let Some(batch)=state.batches.get(&block) {return batch.indexes.get(&id).cloned().map(CdsHandle::Owned);}
+        let block = id.checked_sub(1)? / BLOCK_SIZE;
+        let batch = self
+            .blocks
+            .get(&block)?
+            .get_or_init(|| self.load(block))
+            .as_ref()?;
+        let pos = batch.binary_search_by_key(&id, |(key, _)| *key).ok()?;
+        match &batch[pos].1 {
+            Entry::Resident(index) => Some(CdsHandle::Borrowed(index)),
+            Entry::Spilled(location) => match location.read(self.file.get().unwrap()) {
+                Ok(index) => Some(CdsHandle::Owned(Arc::new(index))),
+                Err(error) => {
+                    let _ = self.error.set(format!(
+                        "Reading temporary CDS data for contig {id}: {error:#}"
+                    ));
+                    None
+                }
+            },
         }
-        let load_start=std::time::Instant::now();
-        let loaded=Self::load(&connection,block,id);
-        drop(connection);
-        let mut state=state.lock().unwrap();
-        state.loads+=1;
-        state.load_ns+=load_start.elapsed().as_nanos() as u64;
-        let batch=match loaded {
-            Ok(batch)=>batch,
-            Err(error)=>{state.error=Some(format!("Loading CDS batch for contig {id}: {error:#}"));return None;}
-        };
-        if batch.bytes==usize::MAX {state.oversized_loads+=1;}
-        let result = batch.indexes.get(&id).cloned().map(CdsHandle::Owned);
-        const CACHE_BYTES: usize = 128 * 1024 * 1024;
-        const CACHE_BATCHES: usize = 64;
-        while !state.order.is_empty()
-            && (state.bytes.saturating_add(batch.bytes) > CACHE_BYTES || state.order.len() >= CACHE_BATCHES)
-        {
-            let old = state.order.pop_front().unwrap();
-            if let Some(old) = state.batches.remove(&old) {
-                state.bytes -= old.bytes;
-            }
-        }
-        // An oversized batch is released after this lookup; only the current
-        // contig's Arc remains owned by its calculation worker.
-        if batch.bytes <= CACHE_BYTES {
-            state.bytes += batch.bytes;
-            state.order.push_back(block);
-            state.batches.insert(block, batch);
-        }
-        result
     }
+
     fn check_error(&self) -> Result<()> {
-        if let Some(state) = &self.state {
-            let state = state.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
-            if let Some(error) = &state.error {
-                anyhow::bail!("{error}");
-            }
+        if let Some(error) = self.error.get() {
+            anyhow::bail!("{error}");
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn database_batches_match_owned_cds_and_reuse_cached_dna() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cds.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE Contig (Contig_id BIGINT); CREATE TABLE Contig_annotation_core (Annotation_id BIGINT, Contig_id BIGINT, \"Start\" BIGINT, \"End\" BIGINT, Strand BIGINT, \"Type\" VARCHAR);
-            CREATE TABLE Annotation_sequence (Annotation_id BIGINT, Nucleotide_sequence VARCHAR);
-            INSERT INTO Contig_annotation_core VALUES (1,1,1,6,-1,'CDS'),(2,1,8,10,1,'gene'),(3,257,1,3,1,'CDS');
-            INSERT INTO Annotation_sequence VALUES (1,'ATGAAA'),(2,'AAA'),(3,'ATG')").unwrap();
-        let source = DatabaseCdsSource::new(&path, true).unwrap();
-        let first = source.lookup(1).unwrap();
-        let repeated = source.lookup(1).unwrap();
-        let actual = first.find_cds(3).unwrap();
-        assert_eq!(
-            (
-                actual.start,
-                actual.end,
-                actual.strand,
-                actual.nucleotide_sequence.as_str()
-            ),
-            (1, 6, -1, "ATGAAA")
-        );
-        assert_eq!(
-            actual.nucleotide_sequence.as_ptr(),
-            repeated.find_cds(3).unwrap().nucleotide_sequence.as_ptr()
-        );
-        assert!(first.find_cds(9).is_none());
-        assert!(source.lookup(2).is_none());
-        assert_eq!(
-            source
-                .lookup(257)
-                .unwrap()
-                .find_cds(2)
-                .unwrap()
-                .nucleotide_sequence,
-            "ATG"
-        );
-        source.check_error().unwrap();
-        assert_eq!(
-            source.state.as_ref().unwrap().lock().unwrap().batches.len(),
-            2
-        );
-        let disabled = DatabaseCdsSource::new(&path, false).unwrap();
-        assert!(disabled.state.is_none() && disabled.lookup(1).is_none());
-    }
-    #[test]
-    fn failed_load_is_reported_instead_of_silently_omitting_codon_annotations() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("broken.db");
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch("CREATE TABLE Contig (Contig_id BIGINT); CREATE TABLE Annotation_sequence (Annotation_id BIGINT)")
-            .unwrap();
-        let source = DatabaseCdsSource::new(&path, true).unwrap();
-        assert!(source.lookup(1).is_none());
-        assert!(source.check_error().is_err());
-    }
-}
+mod tests;

@@ -49,3 +49,40 @@ fn global_rows_keep_query_direction_and_their_distinct_degenerate_orientation_ru
         .unwrap());
     assert_eq!(buffer.repeats.len(), 1);
 }
+
+#[test]
+fn numeric_labels_round_trip_local_ids_and_report_invalid_labels() {
+    for id in [9999, 10000, 99999, 100000] {
+        assert_eq!(numeric_id(&format!("c{id}")).unwrap(), id);
+        assert_eq!(numeric_id(&format!("lcl|c{id}")).unwrap(), id);
+    }
+    for label in ["dbj|c10000|", "lcl|cwrong", "other"] {
+        assert!(numeric_id(label).unwrap_err().to_string().contains(label));
+    }
+}
+
+#[test]
+fn import_errors_include_output_path_line_number_and_invalid_label() {
+    let directory = tempfile::tempdir().unwrap();
+    let writer = DbWriter::create(
+        &directory.path().join("invalid.db"),
+        &[],
+        &[],
+        &[],
+        false,
+        false,
+    )
+    .unwrap();
+    let path = directory.path().join("hits.tsv");
+    std::fs::write(
+        &path,
+        "\nc7\tdbj|c10000|\t97.5\t0\t0\t0\t1\t5\t9\t4\t0\t0\n",
+    )
+    .unwrap();
+    let error = import_outputs(&writer, &[], std::slice::from_ref(&path))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&path.display().to_string()));
+    assert!(error.contains("line 2"));
+    assert!(error.contains("dbj|c10000|"));
+}

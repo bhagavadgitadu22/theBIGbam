@@ -1,6 +1,7 @@
 //! Dedicated sample database consumer for sample-parallel execution.
 //! Filtering, write timing, checkpoints, and finalization retain their existing order.
 
+use super::database_memory::{self, FatalSample};
 use super::diagnostics::{get_rss_mb, log_sample_cleanup, write_sample_timing};
 use super::writing::{
     checkpoint_sample, write_sample_payload, SampleData, SampleIdentity, SampleWriteDetails,
@@ -15,6 +16,7 @@ use std::sync::{mpsc::Receiver, Arc};
 use std::time::{Duration, Instant};
 
 pub(super) struct Settings {
+    pub(super) fatal: FatalSample,
     pub(super) timing_threads: usize,
     pub(super) enable_timing_writer: bool,
     pub(super) terminal_repeats_writer: Option<Arc<TerminalRepeatSearch>>,
@@ -70,12 +72,35 @@ pub(super) fn write_samples(
         counts: Counts::default(),
     };
     for result in rx {
-        writer.write_result(result)?;
+        writer.check_fatal()?;
+        let name = result.sample_name.clone();
+        match writer.write_result(result) {
+            Err(error) if database_memory::is_oom(&error) => {
+                let _ = writer.settings.fatal.set((name, format!("{error:#}")));
+                break;
+            }
+            Err(error) => return Err(error),
+            Ok(()) => database_memory::log(&writer.db_writer, &name, &mut writer.timing_file),
+        }
     }
+    // A failed producer may be the last (or only) sample, with nothing sent.
+    writer.check_fatal()?;
     writer.finish(write_start)
 }
 
 impl SampleWriter {
+    fn check_fatal(&mut self) -> Result<()> {
+        if let Some((name, cause)) = self.settings.fatal.get() {
+            return Err(database_memory::abort(
+                &self.db_writer,
+                name,
+                cause,
+                &mut self.timing_file,
+            ));
+        }
+        Ok(())
+    }
+
     fn write_result(&mut self, result: SampleResult) -> Result<()> {
         let identity = SampleIdentity {
             name: &result.sample_name,
@@ -174,8 +199,10 @@ impl SampleWriter {
             self.settings.enable_timing_writer,
             &mut details,
         ) {
-            self.db_writer
-                .sample_failed(identity.name, &error.to_string())?;
+            if !database_memory::is_oom(&error) {
+                self.db_writer
+                    .sample_failed(identity.name, &format!("{error:#}"))?;
+            }
             return Err(error);
         }
         self.counts.written_count += 1;

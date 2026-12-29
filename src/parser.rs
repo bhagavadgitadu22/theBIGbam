@@ -17,9 +17,25 @@
 //!
 //! # Usage
 //!
-//! Use the main entry point `parse_annotations()` which auto-detects format:
+//! `parse_annotations` detects the format from the file extension.
 //! ```rust
-//! let (contigs, annotations) = parse_annotations(path)?;
+//! use thebigbam_rs::parse_annotations;
+//!
+//! let directory = tempfile::tempdir()?;
+//! let path = directory.path().join("example.gff3");
+//! std::fs::write(&path, concat!(
+//!     "##gff-version 3\n",
+//!     "ctg1\t.\tgene\t1\t12\t.\t+\t.\tID=g1\n",
+//!     "ctg1\t.\tCDS\t1\t9\t.\t+\t0\tParent=g1\n",
+//! ))?;
+//! let (contigs, annotations, qualifiers) = parse_annotations(&path)?;
+//! assert_eq!(contigs.len(), 1);
+//! // The gene contributes to contig length. Only the CDS becomes an annotation.
+//! assert_eq!(contigs[0].length, 12);
+//! assert_eq!(annotations.len(), 1);
+//! assert_eq!(annotations[0].feature_type, "CDS");
+//! assert!(qualifiers.is_empty());
+//! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
 //! Pharokka-specific fields (`phrog`, `function` categories) are extracted

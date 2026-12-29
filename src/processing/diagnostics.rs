@@ -126,8 +126,17 @@ pub(super) fn log_cds_cache(
     if !enabled {
         return;
     }
-    let (loads, ns, oversized, bytes) = source.diagnostics();
-    let line=format!("[Sample {sample}] CDS cache cumulative: {loads} SQL loads, {:.3}s loading, {oversized} oversized batches, {:.1} MiB retained",ns as f64/1e9,bytes as f64/(1024.0*1024.0));
+    let stats = source.diagnostics();
+    let mib = 1024.0 * 1024.0;
+    let line = format!(
+        "[Sample {sample}] CDS cache cumulative: {} SQL loads across {} available blocks, {:.3}s loading, {:.1}/{:.1} MiB resident payload, {:.1} MiB on disk",
+        stats.loads,
+        stats.blocks,
+        stats.load_ns as f64 / 1e9,
+        stats.resident_bytes as f64 / mib,
+        stats.budget_bytes as f64 / mib,
+        stats.spill_bytes as f64 / mib,
+    );
     if let Some(file) = log {
         use std::io::Write;
         let _ = writeln!(file, "{line}");
@@ -480,6 +489,11 @@ fn write_sample_feature_phases(f: &mut fs::File, t: &SampleTimings) -> Result<()
     )?;
     writeln!(
         f,
+        "    . stored evidence  : {:.3} s",
+        ns_to_s(t.terminal.evidence_ns)
+    )?;
+    writeln!(
+        f,
         "    . output parsing   : {:.3} s",
         ns_to_s(t.terminal.parse_ns)
     )?;
@@ -685,6 +699,11 @@ fn write_feature_worker_totals(f: &mut fs::File, timings: &[SampleTimings]) -> R
         f,
         "  Terminal cache waits : {:.3} worker-seconds",
         ns_to_s(timings.iter().map(|t| t.terminal.wait_ns).sum())
+    )?;
+    writeln!(
+        f,
+        "  Stored repeat lookup : {:.3} worker-seconds",
+        ns_to_s(timings.iter().map(|t| t.terminal.evidence_ns).sum())
     )?;
     writeln!(
         f,

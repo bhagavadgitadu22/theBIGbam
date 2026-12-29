@@ -135,7 +135,9 @@ fn memory_budget_mib(total: u64, rss: u64, requested: Option<u64>) -> Result<u64
         headroom >= 128,
         "Insufficient memory headroom for DuckDB: total {total} MiB, RSS {rss} MiB"
     );
-    let desired = requested.unwrap_or((total / 4).min(16 * 1024));
+    // Allow large jobs to retain growing indexes without giving DuckDB the
+    // whole allocation. Explicit requests still respect RSS and the reserve.
+    let desired = requested.unwrap_or((total / 4).min(128 * 1024));
     anyhow::ensure!(desired > 0, "DuckDB memory budget must be positive");
     Ok(desired.min(headroom).max(1))
 }
@@ -234,10 +236,23 @@ mod tests {
 
     #[test]
     fn memory_budget_reserves_rust_and_worker_headroom() {
+        for (allocation, budget) in [(8, 2), (32, 8), (64, 16), (128, 32), (256, 64), (683, 128)] {
+            assert_eq!(
+                memory_budget_mib(allocation * 1024, 0, None).unwrap(),
+                budget * 1024
+            );
+        }
+        let total = 273 * 1024;
         assert_eq!(
-            memory_budget_mib(273 * 1024, 172_033, None).unwrap(),
-            16 * 1024
+            memory_budget_mib(total, 172_033, None).unwrap(),
+            total - 172_033 - total / 5
         );
+        for requested in [4 * 1024, 160 * 1024] {
+            assert_eq!(
+                memory_budget_mib(683 * 1024, 0, Some(requested)).unwrap(),
+                requested
+            );
+        }
         assert_eq!(memory_budget_mib(1024, 0, None).unwrap(), 256);
         assert_eq!(
             memory_budget_mib(10_000, 7_000, Some(8_000)).unwrap(),

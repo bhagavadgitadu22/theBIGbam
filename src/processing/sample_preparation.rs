@@ -46,6 +46,7 @@ pub(super) fn prepare_references<'a>(
     pre_timings.cds_build_secs = t_cds.elapsed().as_secs_f64();
     pre_timings.cds_build_rss_mb = get_rss_mb();
     log_preparation(timing_file, pre_timings);
+    super::database_memory::log(db_writer, "before samples", timing_file);
 
     Ok(SampleReferences {
         mag_member_lookup,

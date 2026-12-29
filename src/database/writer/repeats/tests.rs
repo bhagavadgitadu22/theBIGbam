@@ -44,8 +44,9 @@ fn repeat_rows_prefer_exact_names_and_only_strip_numeric_versions() {
         .unwrap()
         .collect::<duckdb::Result<_>>()
         .unwrap();
-    assert_eq!(direct, vec![(2, 9725)]);
-    assert_eq!(inverted, vec![(1, 9725)]);
+    let identity = |table| (97.25 * crate::types::get_column_scale(table, "Pident")).round() as i32;
+    assert_eq!(direct, vec![(2, identity("Contig_directRepeats"))]);
+    assert_eq!(inverted, vec![(1, identity("Contig_invertedRepeats"))]);
 }
 
 fn repeat(name: &str, is_direct: bool) -> RepeatsData {

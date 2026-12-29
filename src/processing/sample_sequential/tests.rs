@@ -183,3 +183,25 @@ fn insertion_failure_skips_payload_writes_and_final_diagnostics() {
         assert_eq!(run.counts.writing_time_total, Duration::ZERO);
     });
 }
+
+#[test]
+fn mag_oom_propagates_without_counting_a_recoverable_bam_failure() {
+    with_run(None, |mut run| {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch("SET threads=1; SET memory_limit='1MiB'")
+            .unwrap();
+        let error = db
+            .query_row(
+                "SELECT count(DISTINCT i) FROM range(1000000) t(i)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_err();
+        let error = anyhow::Error::from(error).context("Writing MAG results");
+        assert!(database_memory::is_oom(&error), "{error:#}");
+        let propagated = run.handle_mag(Err(error), &context("broken")).unwrap_err();
+        assert!(database_memory::is_oom(&propagated));
+        assert_eq!(run.counts.failed, 0);
+        assert_eq!(run.pb.position(), 0);
+    });
+}

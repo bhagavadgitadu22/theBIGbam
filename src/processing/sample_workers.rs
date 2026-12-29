@@ -1,11 +1,12 @@
 //! Parallel BAM producers: processing, progress, counters, and bounded delivery.
 
 use super::annotation_data::CdsSource;
+use super::database_memory::{is_oom, FatalSample};
 use super::{
     process_sample, ContigLookup, MagMemberLookup, ProcessConfig, SampleProcessResult, SampleResult,
 };
-use crate::types::RepeatsData;
 use crate::features::ModuleFlags;
+use crate::types::RepeatsData;
 use anyhow::Error;
 use indicatif::ProgressBar;
 use rayon::prelude::*;
@@ -25,6 +26,7 @@ pub(super) struct SampleWorkers<'a> {
     pub(super) contig_by_name: &'a dyn ContigLookup,
     pub(super) cds_indexes: &'a dyn CdsSource,
     pub(super) mag_member_lookup: Option<&'a MagMemberLookup>,
+    pub(super) fatal: &'a FatalSample,
     pub(super) tx: &'a SyncSender<SampleResult>,
     pub(super) process_pb: &'a ProgressBar,
     pub(super) is_tty: bool,
@@ -34,9 +36,15 @@ pub(super) struct SampleWorkers<'a> {
 
 impl SampleWorkers<'_> {
     pub(super) fn run(&self, bam_files: &[PathBuf]) {
-        bam_files
-            .par_iter()
-            .for_each(|bam_path| self.process_one(bam_path));
+        // Already running samples can finish computing, but avoid opening any
+        // new readers once the database writer or another producer hits OOM.
+        let _: Option<()> = bam_files.par_iter().try_for_each(|bam_path| {
+            if self.fatal.get().is_some() {
+                return None;
+            }
+            self.process_one(bam_path);
+            Some(())
+        });
     }
 
     fn process_one(&self, bam_path: &Path) {
@@ -52,6 +60,7 @@ impl SampleWorkers<'_> {
             self.cds_indexes,
             self.mag_member_lookup,
         ) {
+            Ok(_) if self.fatal.get().is_some() => (),
             Ok(r) => self.complete_success(r, sample_start),
             Err(e) => self.complete_failure(e, bam_path, sample_start),
         }
@@ -71,6 +80,15 @@ impl SampleWorkers<'_> {
     }
 
     fn complete_failure(&self, e: Error, bam_path: &Path, sample_start: Instant) {
+        if is_oom(&e) {
+            let name = bam_path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .replace("_with_MD", "");
+            let _ = self.fatal.set((name, format!("{e:#}")));
+            return;
+        }
         eprintln!("\nError processing {}: {}", bam_path.display(), e);
         let sample_time = sample_start.elapsed().as_secs_f64();
         self.completed_count.fetch_add(1, Ordering::SeqCst);

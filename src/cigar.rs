@@ -207,10 +207,11 @@ impl<'a> Iterator for MdMismatchNormalizedIter<'a> {
     /// # Rust Concept: impl Iterator
     /// By implementing the `Iterator` trait with its `next()` method, our struct
     /// can be used in `for` loops and with all iterator methods:
-    /// ```ignore
-    /// for pos in md_tag.mismatch_positions_normalized(0, 100) {
-    ///     // pos is yielded one at a time
-    /// }
+    /// ```
+    /// use thebigbam_rs::MdTag;
+    /// let md_tag = MdTag::new(b"2A3C1");
+    /// let positions: Vec<_> = md_tag.mismatch_positions_normalized(0, 100).collect();
+    /// assert_eq!(positions, [2, 6]);
     /// ```
     fn next(&mut self) -> Option<Self::Item> {
         // Parse through the MD tag bytes until we find a mismatch or reach end

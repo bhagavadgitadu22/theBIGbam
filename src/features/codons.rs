@@ -77,32 +77,10 @@ impl CdsIndex {
         indexes
     }
 
-    pub(crate) fn empty() -> Self {
-        Self {
-            intervals: Vec::new(),
-        }
-    }
-    pub(crate) fn push_annotation(&mut self, mut annotation: FeatureAnnotation) {
-        if let Some(sequence) = annotation.nucleotide_sequence.take() {
-            self.intervals.push(CdsInterval {
-                start: annotation.start,
-                end: annotation.end,
-                strand: annotation.strand,
-                nucleotide_sequence: sequence,
-            });
-        }
-    }
-    pub(crate) fn sort_intervals(&mut self) {
-        self.intervals.sort_by_key(|interval| interval.start);
-    }
-
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        self.intervals.capacity() * std::mem::size_of::<CdsInterval>()
-            + self
-                .intervals
-                .iter()
-                .map(|interval| interval.nucleotide_sequence.capacity())
-                .sum::<usize>()
+    /// Database rows arrive ordered by start and then annotation ID.
+    pub(crate) fn from_sorted_intervals(intervals: Vec<CdsInterval>) -> Self {
+        debug_assert!(intervals.windows(2).all(|w| w[0].start <= w[1].start));
+        Self { intervals }
     }
 
     /// Find the CDS covering a given 1-based position, if any.

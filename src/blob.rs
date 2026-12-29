@@ -432,10 +432,17 @@ mod tests {
         assert_eq!(decoded_pos, positions);
         assert_eq!(decoded_values, values);
         assert!(decoded_flags.has_stats && decoded_flags.has_sequence && decoded_flags.has_codons);
+        assert_eq!(decoded_meta.len(), metadata.len());
         for (actual, expected) in decoded_meta.iter().zip(&metadata) {
             assert_eq!(actual.mean, expected.mean);
+            assert_eq!(actual.median, expected.median);
+            assert_eq!(actual.std, expected.std);
             assert_eq!(actual.sequence, expected.sequence);
-            assert_eq!(actual.codon_id, expected.codon_id);
+            assert_eq!(actual.prevalence, Some(expected.prevalence.unwrap_or(0)));
+            assert_eq!(actual.codon_category, expected.codon_category);
+            // The wire format reserves 255 for missing IDs.
+            assert_eq!(actual.codon_id, expected.codon_id.filter(|&id| id != 255));
+            assert_eq!(actual.aa_id, expected.aa_id.filter(|&id| id != 255));
         }
     }
 }

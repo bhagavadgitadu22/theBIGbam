@@ -2,8 +2,7 @@
 //!
 //! Compresses signals by grouping consecutive positions with similar values into runs.
 //! - **Curves**: Uses adaptive RLE with self-referential threshold (compress_ratio * run_value).
-//! - **Bars**: Filters positions where `value > coverage * compress_ratio`. Consecutive
-//!   significant positions are grouped into runs with average values.
+//! - **Bars**: Keep each position meeting the coverage threshold as a separate spike.
 
 use crate::types::PlotType;
 
@@ -69,13 +68,14 @@ fn filter_by_coverage(values: &[f64], coverage: &[f64], threshold: f64) -> Vec<(
 ///
 /// # Example (Bars)
 /// ```
-/// coverage =     [1000, 1000, 1000, 50,  50,  1000, 1000]
-/// mismatches =   [5,    5,    5,    5,   5,   5,    5]
-/// bar_ratio = 0.1
+/// use thebigbam_rs::{compress_signal_with_reference, PlotType};
 ///
-/// Position 1-3: 5 <= 0.1*1000 → filtered (insignificant)
-/// Position 4-5: 5 >= 0.1*50 → saved as runs (significant at low coverage)
-/// Position 6-7: 5 <= 0.1*1000 → filtered (insignificant)
+/// let coverage = [1000., 1000., 1000., 50., 50., 1000., 1000.];
+/// let runs = compress_signal_with_reference(
+///     &[5.; 7], Some(&coverage), PlotType::Bars, 10., 10.,
+/// );
+/// assert_eq!(runs.len(), 2);
+/// assert_eq!((runs[0].start_pos, runs[1].start_pos), (4, 5));
 /// ```
 pub fn compress_signal_with_reference(
     values: &[f64],
@@ -242,10 +242,7 @@ mod tests {
         let curve_ratio = 10.0; // 10% threshold
         let bar_ratio = 10.0;
 
-        // Positions 0-2: 5 <= 0.1*1000 (100) → filtered out (insignificant at high coverage)
-        // Positions 3-4: 5 > 0.1*50 (5) → saved as run (significant at low coverage!)
-        // Positions 5-6: 5 <= 0.1*1000 (100) → filtered out (back to insignificant)
-
+        // Only positions 4 and 5 reach the inclusive 10% threshold.
         let runs = compress_signal_with_reference(
             &mismatches,
             Some(&coverage),
@@ -254,12 +251,10 @@ mod tests {
             bar_ratio,
         );
 
-        // Should have only 1 run: the low-coverage spike (others filtered out)
-        assert_eq!(runs.len(), 1);
-
-        assert_eq!(runs[0].start_pos, 4);
-        assert_eq!(runs[0].end_pos, 5);
-        assert_eq!(runs[0].value, 5.0);
+        assert_eq!(runs.len(), 2);
+        for (run, pos) in runs.iter().zip([4, 5]) {
+            assert_eq!((run.start_pos, run.end_pos, run.value), (pos, pos, 5.0));
+        }
     }
 
     #[test]

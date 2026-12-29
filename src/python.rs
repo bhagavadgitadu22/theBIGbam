@@ -121,7 +121,7 @@ fn process_all_samples<'py>(
             Path::new(extend_db),
             &command_line,
         )
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:#}")))
     })?;
 
     let result = PyDict::new(py);

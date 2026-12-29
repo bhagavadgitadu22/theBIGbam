@@ -123,12 +123,22 @@ impl DbWriter {
         Ok(())
     }
     pub(crate) fn sample_complete(&self,name:&str)->Result<()> {
-        self.lock_conn()?.execute("UPDATE Sample_processing SET State='complete', Error=NULL WHERE State='processing' AND Sample_id=(SELECT Sample_id FROM Sample WHERE Sample_name=?)",params![name])?;
+        self.lock_conn()?.execute("UPDATE Sample_processing SET State='complete', Error=NULL WHERE State='processing' AND Sample_id=(SELECT Sample_id FROM Sample WHERE Sample_name=?)",params![name])
+            .context("Marking sample complete")?;
+        Ok(())
+    }
+    // After OOM, defer potentially large deletes to insert_sample on retry.
+    pub(crate) fn mark_sample_failed(&self, name: &str, error: &str) -> Result<()> {
+        self.lock_conn()?.execute(
+            "UPDATE Sample_processing SET State='failed', Error=? WHERE State<>'complete'
+             AND Sample_id=(SELECT Sample_id FROM Sample WHERE Sample_name=?)",
+            params![error, name],
+        )?;
         Ok(())
     }
     pub(crate) fn sample_failed(&self,name:&str,error:&str)->Result<()> {
+        self.mark_sample_failed(name, error)?;
         let conn=self.lock_conn()?;
-        conn.execute("UPDATE Sample_processing SET State='failed', Error=? WHERE State<>'complete' AND Sample_id=(SELECT Sample_id FROM Sample WHERE Sample_name=?)",params![error,name])?;
         let id={let mut stmt=conn.prepare("SELECT s.Sample_id FROM Sample s JOIN Sample_processing p USING(Sample_id) WHERE s.Sample_name=? AND p.State<>'complete'")?;let mut rows=stmt.query(params![name])?;match rows.next()? {Some(row)=>Some(row.get::<_,i64>(0)?),None=>None}};
         if let Some(id)=id {Self::clear_sample_payload(&conn,id)?;}
         Ok(())
@@ -425,33 +435,35 @@ impl DbWriter {
         // Appenders handle their own transactions - no explicit BEGIN/COMMIT needed
         // Insert coverage data
         let start = timed_start(enable_timing);
-        write_presences(&conn, sample_id, presences)?;
+        write_presences(&conn, sample_id, presences).context("Writing Coverage")?;
         timings.coverage_ns = elapsed_ns(start);
         let start = timed_start(enable_timing);
 
         // Insert packaging mechanisms
-        self.write_packaging(&conn, sample_id, packaging, circular)?;
+        self.write_packaging(&conn, sample_id, packaging, circular).context("Writing packaging data")?;
 
         // Insert misassembly data
-        write_misassembly(&conn, sample_id, misassembly)?;
+        write_misassembly(&conn, sample_id, misassembly).context("Writing Misassembly")?;
 
         // Insert microdiversity data
-        write_microdiversity(&conn, sample_id, microdiversity)?;
+        write_microdiversity(&conn, sample_id, microdiversity).context("Writing Microdiversity")?;
 
         // Insert side misassembly data
-        write_side_misassembly(&conn, sample_id, side_misassembly)?;
+        write_side_misassembly(&conn, sample_id, side_misassembly).context("Writing Side_misassembly")?;
 
         // Insert topology data
-        write_topology(&conn, sample_id, topology)?;
+        write_topology(&conn, sample_id, topology).context("Writing Topology")?;
         timings.metrics_ns = elapsed_ns(start);
 
         // Flush non-blob WAL data before the heavy blob writes
         let start = timed_start(enable_timing && checkpoint_before_blobs);
-        if checkpoint_before_blobs { conn.execute("FORCE CHECKPOINT", []).ok(); }
+        if checkpoint_before_blobs {
+            conn.execute("FORCE CHECKPOINT", []).context("Checkpoint before feature BLOBs")?;
+        }
         timings.checkpoint_ns = elapsed_ns(start);
 
         // Insert feature BLOBs (compressed format)
-        self.write_feature_blobs_timed(&conn, sample_id, feature_blobs, enable_timing, &mut timings)?;
+        self.write_feature_blobs_timed(&conn, sample_id, feature_blobs, enable_timing, &mut timings).context("Writing feature BLOBs")?;
 
         Ok(timings)
     }
@@ -521,7 +533,7 @@ impl DbWriter {
                 "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_name = ?",
                 params![table_name],
                 |row| row.get(0),
-            ).unwrap_or(false);
+            ).with_context(|| format!("Checking table {table_name} before building {idx_name}"))?;
             if !exists {
                 eprintln!("[index] {} on {} (skipped, table absent)", idx_name, table_name);
                 continue;

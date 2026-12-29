@@ -20,12 +20,6 @@ mod annotation_import_tests {
         }
     }
 
-    fn rows(writer: &DbWriter, table: &str) -> Vec<String> {
-        let conn = writer.lock_conn().unwrap();
-        let mut stmt = conn.prepare(&format!("SELECT CAST(to_json(t) AS VARCHAR) AS row FROM {table} t ORDER BY row")).unwrap();
-        stmt.query_map([], |r| r.get(0)).unwrap().collect::<duckdb::Result<Vec<_>>>().unwrap()
-    }
-
     #[test]
     fn mag_blast_batches_preserve_query_direction_and_repeat_orientation() {
         let directory = tempfile::tempdir().unwrap();
@@ -75,6 +69,7 @@ mod annotation_import_tests {
 
     #[test]
     fn batched_annotations_match_monolithic_including_cross_batch_relationships() {
+        use crate::db::table_rows;
         let directory = tempfile::tempdir().unwrap();
         let contigs = vec![
             ContigInfo { name: "a".into(), aliases: vec![], length: 9, sequence: Some(b"ATGAAATAA".to_vec()) },
@@ -101,7 +96,7 @@ mod annotation_import_tests {
         streamed.append_annotation_batch(&contigs[1..], &annotations[3..], &quals[1..], 1, 3).unwrap();
         streamed.finish_annotation_import().unwrap();
         for table in ["Contig", "Contig_sequence", "Contig_annotation_core", "Annotation_sequence", "Annotation_qualifier", "Annotation_segments", "Contig_qualifier", "Annotated_types", "Constants_for_plotting", "Color_templates", "Color_rules"] {
-            assert_eq!(rows(&reference, table), rows(&streamed, table), "table {table}");
+            assert_eq!(table_rows(&reference, table), table_rows(&streamed, table), "table {table}");
         }
         assert_eq!(streamed.get_contig_id("b"), Some(2));
     }

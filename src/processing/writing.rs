@@ -5,7 +5,7 @@ use super::mag_coverage_fails;
 use crate::db::DbWriter;
 use crate::types::{MicrodiversityData, MisassemblyData, SideMisassemblyData, TopologyData};
 use crate::types::{PackagingData, PresenceData, SequencingType};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
@@ -99,7 +99,7 @@ impl SampleIdentity<'_> {
             total,
             mapped,
             self.circular,
-        )
+        ).context("Inserting sample")
     }
 }
 
@@ -293,7 +293,7 @@ fn write_mag_results(writer:&DbWriter,_name:&str,id:i64,results:&MagResultVec)->
     if results.is_empty() {return Ok(0);}
     let start=std::time::Instant::now();
     let conn=writer.lock_conn()?;
-    writer.write_mag_coverages(&conn,id,results)?;
+    writer.write_mag_coverages(&conn,id,results).context("Writing MAG coverage")?;
     Ok(start.elapsed().as_nanos() as u64)
 }
 

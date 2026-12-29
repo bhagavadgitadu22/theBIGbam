@@ -9,6 +9,8 @@ fn timing_output_retains_section_order_overlap_notes_and_aggregate_values() {
     timing.sample_name = "sample".into();
     timing.header_read = std::time::Duration::from_secs(1);
     timing.db_overlapped = true;
+    timing.terminal.evidence_ns = 250_000_000;
+    timing.terminal.parse_ns = 100_000_000;
     timing.db_detail.zoom_rows = 1;
     timing.db_detail.chunk_rows = 2;
     timing.db_detail.zoom_bytes = 3;
@@ -32,6 +34,10 @@ fn timing_output_retains_section_order_overlap_notes_and_aggregate_values() {
     assert!(text.contains("DB writes overlap processing"));
     let totals = text.split("### Grand totals").nth(1).unwrap();
     assert_totals_order(totals);
+    assert!(text.contains("stored evidence  : 0.250 s"));
+    assert!(text.contains("output parsing   : 0.100 s"));
+    assert!(totals.contains("Stored repeat lookup : 0.500 worker-seconds"));
+    assert!(totals.contains("Terminal parsing     : 0.200 worker-seconds"));
     let header = totals
         .lines()
         .find(|line| line.contains("Header read"))

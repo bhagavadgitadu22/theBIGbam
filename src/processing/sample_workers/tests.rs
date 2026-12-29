@@ -44,6 +44,7 @@ fn with_worker(action: impl FnOnce(SampleWorkers<'_>, Receiver<SampleResult>)) {
         contig_by_name: &contigs,
         cds_indexes: &cds,
         mag_member_lookup: None,
+        fatal: &FatalSample::default(),
         tx: &tx,
         process_pb: &progress,
         is_tty: true,
@@ -89,5 +90,25 @@ fn receiver_disconnection_counts_delivery_failure_after_processing_progress() {
         assert_eq!(worker.completed_count.load(Ordering::SeqCst), 1);
         assert_eq!(worker.failed_count.load(Ordering::SeqCst), 1);
         assert_eq!(worker.process_pb.position(), 1);
+    });
+}
+
+#[test]
+fn producer_oom_stops_new_work_and_preserves_first_error() {
+    with_worker(|worker, _| {
+        for name in ["first_with_MD.bam", "second.bam"] {
+            worker.complete_failure(
+                anyhow::anyhow!("Out of Memory Error: failed to pin block of size 256 KiB")
+                    .context("Loading CDS block"),
+                Path::new(name),
+                Instant::now(),
+            );
+        }
+        worker.run(&[PathBuf::from("never.bam")]);
+        let (name, cause) = worker.fatal.get().unwrap();
+        assert_eq!(name, "first");
+        assert!(cause.contains("Loading CDS block"));
+        assert_eq!(worker.completed_count.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.failed_count.load(Ordering::SeqCst), 0);
     });
 }

@@ -5,6 +5,7 @@ use std::sync::mpsc::sync_channel;
 
 fn settings() -> Settings {
     Settings {
+        fatal: FatalSample::default(),
         timing_threads: 2,
         enable_timing_writer: false,
         terminal_repeats_writer: None,
@@ -145,4 +146,107 @@ fn payload_failure_marks_the_sample_failed_and_returns_the_write_error() {
     assert_eq!(consumer.counts.written_count, 0);
     let state: String = consumer.db_writer.lock_conn().unwrap().query_row("SELECT State FROM Sample_processing p JOIN Sample s USING(Sample_id) WHERE s.Sample_name='broken'", [], |r| r.get(0)).unwrap();
     assert_eq!(state, "failed");
+}
+
+#[test]
+fn oom_stops_queued_samples_preserves_completed_data_and_skips_indexes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("abort.db");
+    let log = directory.path().join("diagnostics.log");
+    let writer = writer(&path);
+    // Inject the failure only when completing sample 2, after its coverage was written.
+    writer
+        .lock_conn()
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE Sample_processing;
+         CREATE TABLE Sample_processing (
+            Sample_id INTEGER PRIMARY KEY, State VARCHAR NOT NULL, Error VARCHAR,
+            CHECK (CASE WHEN Sample_id=2 AND State='complete'
+                THEN error('Out of Memory Error: injected block failure') ELSE true END)
+         );
+         CREATE TABLE IF NOT EXISTS Phage_termini (Packaging_id INTEGER)",
+        )
+        .unwrap();
+    let (tx, rx) = sync_channel(3);
+    for name in ["done", "broken", "later"] {
+        assert!(tx.send(result(name, true)).is_ok());
+    }
+    drop(tx);
+    let mut options = settings();
+    options.create_indexes = true;
+    let fatal = options.fatal.clone();
+    let error = write_samples(
+        writer,
+        rx,
+        ProgressBar::hidden(),
+        Some(fs::File::create(&log).unwrap()),
+        options,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert_eq!(fatal.get().unwrap().0, "broken");
+    for expected in [
+        "broken",
+        "Marking sample complete",
+        "injected block failure",
+        "--extend",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    let timing = fs::read_to_string(log).unwrap();
+    for expected in [
+        "DuckDB memory [done]",
+        "ART_INDEX=",
+        "BASE_TABLE=",
+        "temporary storage",
+        "injected block failure",
+    ] {
+        assert!(timing.contains(expected), "{timing}");
+    }
+    let conn = duckdb::Connection::open(&path).unwrap();
+    let states: String = conn
+        .query_row(
+            "SELECT string_agg(Sample_name || '=' || State, ',' ORDER BY Sample_id)
+         FROM Sample JOIN Sample_processing USING(Sample_id)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(states, "done=complete,broken=failed");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM Coverage JOIN Sample USING(Sample_id) WHERE Sample_name='done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let indexes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM duckdb_indexes() WHERE index_name='idx_phage_termini_pkg'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 0);
+    drop(conn);
+
+    // Reopening for --extend must reuse the interrupted ID and remove just its rows.
+    let retry = DbWriter::open(&path, &[], &[], &[], true).unwrap();
+    let id = retry
+        .insert_sample("broken", "single-short", 10, 6, false)
+        .unwrap();
+    assert_eq!(id, 2);
+    let remaining: Vec<i64> = retry
+        .lock_conn()
+        .unwrap()
+        .prepare("SELECT Sample_id FROM Coverage")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<duckdb::Result<_>>()
+        .unwrap();
+    assert_eq!(remaining, vec![1]);
 }
