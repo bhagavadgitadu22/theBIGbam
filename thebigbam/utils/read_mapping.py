@@ -1,12 +1,16 @@
+import os
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional
 
+import pysam
 from Bio import SeqIO
 
 from thebigbam.utils.convert_circular_bam import convert_circular_bam
@@ -130,7 +134,65 @@ def _get_version() -> str:
         return "unknown"
 
 
-def _inject_bam_headers(bam_path: Path, circular: bool, threads: int, command_line: str) -> None:
+def _count_input(path, output=None):
+    reads = bases = 0
+    try:
+        with pysam.FastxFile(str(path), persist=False) as records:
+            for record in records:
+                reads += 1
+                bases += len(record.sequence)
+                if output is not None:
+                    output.write(str(record).encode() + b"\n")
+    finally:
+        if output is not None:
+            output.close()
+    return reads, bases
+
+
+def _input_totals(counts, interleaved):
+    reads = sum(n for n, _ in counts)
+    bases = sum(n for _, n in counts)
+    if len(counts) == 2 and counts[0][0] != counts[1][0]:
+        raise ValueError("R1 and R2 have different read counts")
+    if interleaved and reads % 2:
+        raise ValueError("Interleaved input has an odd number of reads")
+    return reads, bases, reads // 2 if interleaved or len(counts) == 2 else 0
+
+
+def _map_and_count(mapper_cmd, paths, view_cmd, sort_cmd, stream):
+    # Minimap2 may reopen its inputs for each part of a split reference index.
+    # In that case keep the original paths seekable and count separately.
+    with ExitStack() as stack:
+        readers, outputs = [], []
+        if stream and Path("/dev/fd").is_dir():
+            for _ in paths:
+                r, w = os.pipe()
+                readers.append(stack.enter_context(os.fdopen(r, "rb")))
+                outputs.append(stack.enter_context(os.fdopen(w, "wb", buffering=262144)))
+            mapper_cmd = mapper_cmd[:-len(paths)] + [f"/dev/fd/{f.fileno()}" for f in readers]
+        else:
+            outputs = [None] * len(paths)
+
+        with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+            with subprocess.Popen(mapper_cmd, stdout=subprocess.PIPE,
+                                  pass_fds=[f.fileno() for f in readers]) as mapper:
+                for reader in readers:
+                    reader.close()
+                jobs = [pool.submit(_count_input, path, out) for path, out in zip(paths, outputs)]
+                with subprocess.Popen(view_cmd, stdin=mapper.stdout, stdout=subprocess.PIPE) as view:
+                    mapper.stdout.close()
+                    try:
+                        subprocess.run(sort_cmd, stdin=view.stdout, check=True)
+                    finally:
+                        view.stdout.close()
+            for proc in (mapper, view):
+                if proc.returncode:
+                    raise subprocess.CalledProcessError(proc.returncode, proc.args)
+            return [job.result() for job in jobs]
+
+
+def _inject_bam_headers(bam_path: Path, circular: bool, threads: int, command_line: str,
+                        totals: tuple[int, int, int]) -> None:
     """Inject @PG and @CO headers into a BAM file using samtools reheader."""
     version = _get_version()
 
@@ -148,6 +210,8 @@ def _inject_bam_headers(bam_path: Path, circular: bool, threads: int, command_li
 
     header_lines.append(pg_line)
     header_lines.append(co_line)
+    reads, bases, pairs = totals
+    header_lines.append(f"@CO\ttheBIGbam:fastq={reads},{bases},{pairs}")
     new_header = "\n".join(header_lines) + "\n"
 
     # Write new header to temp file, reheader to temp BAM, then replace original
@@ -196,10 +260,6 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
     bwa_index_sidecars = []
     split_prefix = None
     try:
-        if mapper.startswith('minimap2'):
-            split_dir = Path(tempfile.mkdtemp(prefix="mm2_split_"))
-            split_prefix = str(split_dir / "part")
-
         if circular:
             doubled = Path(tempfile.mkstemp(prefix=assembly.stem + "_doubled_", suffix=".fasta")[1])
             _double_fasta(assembly, doubled)
@@ -233,7 +293,14 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
         elif mapper == 'bwa-mem2' and bwa_params:
             extra_params = shlex.split(bwa_params)
 
-        split_args = ["--split-prefix", split_prefix] if split_prefix else []
+        # With --split-prefix, minimap2 rereads FASTQs even for a single index part.
+        split_possible = mapper.startswith("minimap2") and (
+            work_assembly.stat().st_size >= 4_000_000_000
+            or any(arg.startswith("-I") for arg in extra_params)
+        )
+        if split_possible:
+            split_prefix = str(Path(tempfile.mkdtemp(prefix="mm2_split_")) / "part")
+        split_args = ["--split-prefix", split_prefix] if split_possible else []
 
         if mapper == 'minimap2-sr':
             mapper_cmd = ["minimap2", "-ax", "sr", "-t", str(threads)] + split_args + extra_params + [str(work_assembly)] + reads_args
@@ -262,6 +329,8 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
 
         sorted_bam = Path(tempfile.mkstemp(prefix=output_file.stem + "_sorted_", suffix=".bam")[1])
 
+        temp_files.append(sorted_bam)
+
         # Build optional per-read quality filter expressions for samtools view -e
         _identity_expr = ""
         _aligned_expr = ""
@@ -282,12 +351,8 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
         print("COMMAND_VIEW:", " ".join(view_cmd), flush=True)
         print("COMMAND_SORT:", " ".join(sort_cmd), flush=True)
 
-        p1 = subprocess.Popen(mapper_cmd, stdout=subprocess.PIPE)
-        p2 = subprocess.Popen(view_cmd, stdin=p1.stdout, stdout=subprocess.PIPE)
-        # Close p1.stdout in parent to allow p1 to receive SIGPIPE if p2 exits
-        p1.stdout.close()
-        subprocess.run(sort_cmd, stdin=p2.stdout, check=True)
-        p2.stdout.close()
+        counts = _map_and_count(mapper_cmd, reads_args, view_cmd, sort_cmd, not split_possible)
+        totals = _input_totals(counts, interleaved is not None)
 
         # Apply per-read quality filters (if any) and report filtering stats
         if _combined_expr:
@@ -341,7 +406,7 @@ def map_with_mapper(threads: int, assembly_file: Path, mapper: str, read1: Optio
         if circular:
             cmd_parts.append("--circular")
         command_line = "thebigbam mapping-per-sample " + " ".join(cmd_parts)
-        _inject_bam_headers(output_file, circular, threads, command_line)
+        _inject_bam_headers(output_file, circular, threads, command_line, totals)
 
         # Re-index after header rewrite
         subprocess.run(["samtools", "index", "-@", str(threads), str(output_file)], check=True)

@@ -482,3 +482,24 @@ mod sample_recovery_tests {
     }
 
 }
+
+#[test]
+fn sample_totals_survive_mag_updates_and_fall_back_for_external_bams() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = DbWriter::create(&dir.path().join("stats.db"), &[], &[], &[], true, true).unwrap();
+    writer.fastq_stats.insert("paired".into(), crate::types::FastqStats {
+        reads: 40_000_000, bases: 6_000_000_000, pairs: 20_000_000,
+    });
+    for name in ["paired", "external"] {
+        let id = writer.insert_sample(name, "paired-short", 0, 0, false).unwrap();
+        writer.update_sample_read_counts(id, 12, 9).unwrap();
+    }
+    let conn = writer.lock_conn().unwrap();
+    let counts = |name: &str| -> (i64, i64, Option<i64>, Option<i64>) {
+        conn.query_row("SELECT Number_of_reads, Number_of_mapped_reads, Number_of_bases, Number_of_pairs
+                        FROM Sample WHERE Sample_name=?", [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+    };
+    assert_eq!(counts("paired"), (40_000_000, 9, Some(6_000_000_000), Some(20_000_000)));
+    assert_eq!(counts("external"), (12, 9, None, None));
+}

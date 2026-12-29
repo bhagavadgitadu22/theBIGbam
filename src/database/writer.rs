@@ -85,6 +85,7 @@ pub struct DbWriter {
     contig_name_to_id: HashMap<String, i64>,
     contig_id_to_length: HashMap<i64, i32>,
     terminase_cache: HashMap<i64, Vec<(i32, i32)>>,
+    pub(crate) fastq_stats: HashMap<String, crate::types::FastqStats>,
     sample_name_to_id: Mutex<HashMap<String, i64>>,
     next_sample_id: Mutex<i64>,
     next_packaging_id: Mutex<i64>,
@@ -347,6 +348,10 @@ impl DbWriter {
     /// Insert a sample and return its ID.
     pub fn insert_sample(&self, sample_name: &str, sequencing_type: &str, total_reads: u64, mapped_reads: u64, circular_mapping: bool) -> Result<i64> {
         let conn=self.lock_conn()?;
+        let stats = self.fastq_stats.get(sample_name);
+        let reads = stats.map_or(total_reads as i64, |s| s.reads);
+        let bases = stats.map(|s| s.bases);
+        let pairs = stats.map(|s| s.pairs);
         let existing:Option<(i64,String)>= {
             let mut stmt=conn.prepare("SELECT s.Sample_id, COALESCE(p.State,'complete') FROM Sample s LEFT JOIN Sample_processing p USING(Sample_id) WHERE Sample_name=?")?;
             let mut rows=stmt.query(params![sample_name])?;
@@ -356,7 +361,8 @@ impl DbWriter {
             anyhow::ensure!(state!="complete","Sample '{}' is already complete",sample_name);
             conn.execute("UPDATE Sample_processing SET State='processing',Error=NULL WHERE Sample_id=?",params![id])?;
             Self::clear_sample_payload(&conn,id)?;
-            conn.execute("UPDATE Sample SET Sequencing_type=?,Number_of_reads=?,Number_of_mapped_reads=?,Circular_mapping=? WHERE Sample_id=?",params![sequencing_type,total_reads as i64,mapped_reads as i64,circular_mapping,id])?;
+            conn.execute("UPDATE Sample SET Sequencing_type=?,Number_of_reads=?,Number_of_mapped_reads=?,Circular_mapping=?,Number_of_bases=?,Number_of_pairs=? WHERE Sample_id=?",
+                params![sequencing_type,reads,mapped_reads as i64,circular_mapping,bases,pairs,id])?;
             id
         } else {
             let mut next=self.next_sample_id.lock().map_err(|e|anyhow::anyhow!("{e}"))?;
@@ -364,7 +370,8 @@ impl DbWriter {
             // State is inserted first: a kill between these statements cannot
             // cause a subsequently inserted Sample row to be mistaken for complete.
             conn.execute("INSERT INTO Sample_processing VALUES (?,'processing',NULL)",params![id])?;
-            conn.execute("INSERT INTO Sample (Sample_id,Sample_name,Sequencing_type,Number_of_reads,Number_of_mapped_reads,Circular_mapping) VALUES (?,?,?,?,?,?)",params![id,sample_name,sequencing_type,total_reads as i64,mapped_reads as i64,circular_mapping])?;
+            conn.execute("INSERT INTO Sample (Sample_id,Sample_name,Sequencing_type,Number_of_reads,Number_of_mapped_reads,Circular_mapping,Number_of_bases,Number_of_pairs) VALUES (?,?,?,?,?,?,?,?)",
+                params![id,sample_name,sequencing_type,reads,mapped_reads as i64,circular_mapping,bases,pairs])?;
             id
         };
         drop(conn);
@@ -377,7 +384,8 @@ impl DbWriter {
 
     pub(crate) fn update_sample_read_counts(&self, sample_id: i64, total_reads: u64, mapped_reads: u64) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute("UPDATE Sample SET Number_of_reads = ?, Number_of_mapped_reads = ? WHERE Sample_id = ?",
+        // MAG streaming finishes after insertion. Preserve any original FASTQ total.
+        conn.execute("UPDATE Sample SET Number_of_reads = CASE WHEN Number_of_bases IS NULL THEN ? ELSE Number_of_reads END, Number_of_mapped_reads = ? WHERE Sample_id = ?",
             params![total_reads as i64, mapped_reads as i64, sample_id])?;
         Ok(())
     }

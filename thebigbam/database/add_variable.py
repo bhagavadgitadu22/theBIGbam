@@ -32,7 +32,7 @@ def add_add_variable_args(parser):
     parser.add_argument('--color', required=True, help='Color for the variable (hex code: example #FF0000 for red)')
     parser.add_argument('--title', required=True, help='Title for the variable')
     parser.add_argument('--csv', dest='csv_file', required=True, help='CSV file with variable data. Required columns Contig,Sample,First_position,Last_position,Value. If all values for Sample are empty a Contig feature will be added instead of Contig/Sample pair feature.')
-    parser.add_argument('--force', action='store_true', default=False, help='Remove existing variable with the same name before adding')
+    parser.add_argument('--force', action='store_true', default=False, help='Replace an existing custom variable with the same name')
 
 
 def run_add_variable(args):
@@ -61,30 +61,34 @@ def run_add_variable(args):
 
     # --- Connect ---
     conn = duckdb.connect(DB)
-    cur = conn.cursor()
 
     try:
-        # --- Check variable existence ---
-        cur.execute("SELECT Variable_id, Feature_table_name FROM Variable WHERE Variable_name=?", (var_name,))
-        existing = cur.fetchone()
+        conn.begin()
+        existing = conn.execute(
+            "SELECT Variable_id, Feature_table_name, Module, Module_order FROM Variable WHERE Variable_name=?",
+            (var_name,),
+        ).fetchone()
         if existing:
-            if args.force:
-                existing_id, existing_table = existing
-                cur.execute(f"DROP TABLE IF EXISTS {existing_table}")
-                cur.execute("DELETE FROM Variable WHERE Variable_id=?", (existing_id,))
-                print(f"Removed existing variable '{var_name}' (--force)", flush=True)
-            else:
-                raise ValueError(f"ERROR: Variable '{var_name}' already exists in the database. Use --force to replace it.")
+            existing_id, existing_table, module, existing_order = existing
+            if module != "Custom":
+                raise ValueError(f"Built-in variable '{var_name}' cannot be replaced.")
+            if not args.force:
+                raise ValueError(f"Variable '{var_name}' already exists. Use --force to replace it.")
+            if existing_table not in (f"Contig_{var_name}", f"Feature_{var_name}") or conn.execute(
+                "SELECT 1 FROM Variable WHERE lower(Feature_table_name)=lower(?) AND Variable_id<>?",
+                (existing_table, existing_id),
+            ).fetchone():
+                raise ValueError(f"Variable '{var_name}' does not have a dedicated custom table.")
 
         # --- Read known samples and contigs ---
-        cur.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'Sample'")
-        if cur.fetchone() is not None:
-            cur.execute("SELECT Sample_name, Sample_id FROM Sample")
-            samples = dict(cur.fetchall())
+        conn.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'Sample'")
+        if conn.fetchone() is not None:
+            conn.execute("SELECT Sample_name, Sample_id FROM Sample")
+            samples = dict(conn.fetchall())
         else:
             samples = {}
-        cur.execute("SELECT Contig_name, Contig_id, Contig_length FROM Contig")
-        contigs_info = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+        conn.execute("SELECT Contig_name, Contig_id, Contig_length FROM Contig")
+        contigs_info = {row[0]: (row[1], row[2]) for row in conn.fetchall()}
 
         # --- Pre-read CSV and detect contig-only mode ---
         with open(csv_file, newline="") as f:
@@ -140,8 +144,8 @@ def run_add_variable(args):
                 # --- Check sample/contig pair is present ---
                 sample_id = samples[sample]
                 if (contig_id, sample_id) not in presences_validated and (contig_id, sample_id) not in absences_validated:
-                    cur.execute("SELECT 1 FROM Coverage WHERE Contig_id=? AND Sample_id=? LIMIT 1", (contig_id, sample_id))
-                    exists = cur.fetchone() is not None
+                    conn.execute("SELECT 1 FROM Coverage WHERE Contig_id=? AND Sample_id=? LIMIT 1", (contig_id, sample_id))
+                    exists = conn.fetchone() is not None
 
                     if not exists:
                         absences_validated.append((contig_id, sample_id))
@@ -195,21 +199,25 @@ def run_add_variable(args):
                             f"[{curr_start}, {curr_end}] overlaps with [{next_start}, {next_end}]"
                         )
 
-        # --- Create new variable ---
-        # Get the next Variable_id (table uses explicit integer PK, not auto-increment)
-        cur.execute("SELECT COALESCE(MAX(Variable_id), 0) + 1 FROM Variable")
-        next_var_id = cur.fetchone()[0]
-        # Get the next Module_order for the Custom module
-        cur.execute("SELECT COALESCE(MAX(Module_order), 0) + 1 FROM Variable WHERE Module='Custom'")
-        next_module_order = cur.fetchone()[0]
-        cur.execute("""
+        if existing:
+            if not rows_to_insert:
+                raise ValueError("No valid replacement records. Existing variable retained.")
+            conn.execute(f'DROP TABLE "{existing_table}"')
+            conn.execute("DELETE FROM Variable WHERE Variable_id=?", (existing_id,))
+            next_var_id, next_module_order = existing_id, existing_order
+        else:
+            next_var_id = conn.execute("SELECT COALESCE(MAX(Variable_id), 0) + 1 FROM Variable").fetchone()[0]
+            next_module_order = conn.execute(
+                "SELECT COALESCE(MAX(Module_order), 0) + 1 FROM Variable WHERE Module='Custom'"
+            ).fetchone()[0]
+        conn.execute("""
         INSERT INTO Variable (Variable_id, Variable_name, Subplot, Module, Module_order, "Type", Color, Alpha, Fill_alpha, "Size", Title, Help, Feature_table_name)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (next_var_id, var_name, subplot, "Custom", next_module_order, vtype, color, float(alpha), float(fill_alpha), float(size), title, "", feature_table))
 
         # --- Create associated feature table ---
         if contig_only:
-            cur.execute(f"""
+            conn.execute(f"""
             CREATE TABLE {feature_table} (
                 Contig_id INTEGER,
                 First_position INTEGER,
@@ -218,7 +226,7 @@ def run_add_variable(args):
             );
             """)
         else:
-            cur.execute(f"""
+            conn.execute(f"""
             CREATE TABLE {feature_table} (
                 Contig_id INTEGER,
                 Sample_id INTEGER,
@@ -231,15 +239,18 @@ def run_add_variable(args):
         # --- Insert data ---
         if contig_only:
             if rows_to_insert:
-                cur.executemany(f"INSERT INTO {feature_table} (Contig_id, First_position, Last_position, Value) VALUES (?, ?, ?, ?)", rows_to_insert)
+                conn.executemany(f"INSERT INTO {feature_table} (Contig_id, First_position, Last_position, Value) VALUES (?, ?, ?, ?)", rows_to_insert)
         else:
             if rows_to_insert:
-                cur.executemany(f"INSERT INTO {feature_table} (Contig_id, Sample_id, First_position, Last_position, Value) VALUES (?, ?, ?, ?, ?)", rows_to_insert)
+                conn.executemany(f"INSERT INTO {feature_table} (Contig_id, Sample_id, First_position, Last_position, Value) VALUES (?, ?, ?, ?, ?)", rows_to_insert)
 
         update_database_metadata(conn)
         conn.commit()
         print(f"Variable '{var_name}' added and {len(rows_to_insert)} records inserted into '{feature_table}'", flush=True)
 
+    except (ValueError, OSError, duckdb.Error) as exc:
+        print(f"Error: {exc}", flush=True)
+        return 1
     except Exception:
         traceback.print_exc()
         return 1

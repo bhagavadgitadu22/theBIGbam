@@ -2,7 +2,7 @@
 //! Data stays explicit at the transitions between preparation and sample work.
 
 use super::diagnostics::{get_rss_mb, open_timing_log, print_summary, PreSampleTimings};
-use super::inputs::{detect_all_sample_circularities, validate_inputs};
+use super::inputs::{read_mapping_headers, validate_inputs};
 use super::reference_processing::{self, ReferenceProcessing, ReferenceProcessor};
 use super::references::{self, PreparedReferences};
 use super::{
@@ -59,7 +59,7 @@ pub(super) fn run(inputs: RunInputs<'_>) -> Result<ProcessResult> {
     let mut pipeline = Pipeline::new(inputs, run_start);
     let references = pipeline.parse_references()?;
     let mut prepared = pipeline.open_database(references)?;
-    let circularity_map = pipeline.detect_circularity()?;
+    let circularity_map = pipeline.detect_circularity(&mut prepared.db_writer)?;
     let evidence = pipeline.prepare_evidence(&mut prepared)?;
     if inputs.bam_files.is_empty() {
         return finalization::finish_annotations(
@@ -242,7 +242,7 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    fn detect_circularity(&mut self) -> Result<HashMap<PathBuf, bool>> {
+    fn detect_circularity(&mut self, writer: &mut DbWriter) -> Result<HashMap<PathBuf, bool>> {
         let inputs = self.inputs;
         let config = inputs.config;
         let t_circ = if config.enable_timing {
@@ -251,7 +251,7 @@ impl<'a> Pipeline<'a> {
             None
         };
         let circularity_map = if !inputs.bam_files.is_empty() {
-            detect_all_sample_circularities(inputs.bam_files)?
+            read_mapping_headers(inputs.bam_files, writer)?
         } else {
             HashMap::new()
         };

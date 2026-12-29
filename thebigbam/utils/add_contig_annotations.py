@@ -16,6 +16,18 @@ CSV_EXTS = ('.csv',)
 MULTI_VALUE_SEP = "^"
 
 
+def _check_qualifier(key, qualifiers, *, gff, source):
+    # GFF accepts both spellings. Adding the canonical key would mask the alias.
+    if key in {"locus_tag", "locus-tag"}:
+        protected = "locus_tag" in qualifiers or "locus-tag" in qualifiers
+    elif gff:
+        protected = key in {"ID", "Parent", "Derives_from"} and key in qualifiers
+    else:
+        protected = key == "gene" and key in qualifiers and not qualifiers.get("locus_tag")
+    if protected:
+        raise ValueError(f"{source}: cannot modify structural qualifier '{key}'")
+
+
 def _sanitize_value(val, warn_cb):
     if "^" in val:
         warn_cb(f"value contains reserved separator '^' — replacing with '_': {val!r}")
@@ -226,6 +238,8 @@ def _process_genbank_file(annot_path, csv_lookup, match_by_cols, value_cols, for
                     if not val:
                         continue
                     out_col = (prefix + col) if prefix else col
+                    if force or keep_multiple:
+                        _check_qualifier(out_col, feat.qualifiers, gff=False, source=row_source)
                     val = _sanitize_value(
                         val, lambda msg: stats["warnings"].append(f"{row_source}: {msg}"))
                     if out_col in feat.qualifiers:
@@ -349,6 +363,8 @@ def _process_gff_file(annot_path, csv_lookup, match_by_cols, value_cols, force, 
                     if not val:
                         continue
                     out_col = (prefix + col) if prefix else col
+                    if force or keep_multiple:
+                        _check_qualifier(out_col, attr_dict, gff=True, source=row_source)
                     val = _sanitize_value(
                         val, lambda msg: stats["warnings"].append(f"{row_source}: {msg}"))
                     existing_idx = next(
@@ -486,7 +502,13 @@ def run_add_contig_annotations(args):
                 print(f"  {Path(annot_path).name}: no modifications, not written", flush=True)
 
     for af in annot_files:
-        fmt, data, stats = _process_one_file(af, csv_lookup, match_by_cols, value_cols, args.force, prefix or None, args.keep_multiple)
+        try:
+            fmt, data, stats = _process_one_file(
+                af, csv_lookup, match_by_cols, value_cols, args.force, prefix or None, args.keep_multiple
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", flush=True)
+            return 1
         _handle_result(af, fmt, data, stats)
 
     if pending_copies:

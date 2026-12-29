@@ -220,13 +220,18 @@ fn create_sample_table(conn: &Connection) -> Result<()> {
             Sample_id INTEGER PRIMARY KEY,
             Sample_name TEXT UNIQUE,
             Sequencing_type TEXT,
-            Number_of_reads INTEGER,
-            Number_of_mapped_reads INTEGER,
+            Number_of_reads BIGINT,
+            Number_of_mapped_reads BIGINT,
             Circular_mapping BOOLEAN
         )",
         [],
     )
     .context("Failed to create Sample table")?;
+    // Also upgrade existing databases on --extend, leaving old totals unknown.
+    conn.execute_batch(
+        "ALTER TABLE Sample ADD COLUMN IF NOT EXISTS Number_of_bases BIGINT;
+         ALTER TABLE Sample ADD COLUMN IF NOT EXISTS Number_of_pairs BIGINT;"
+    )?;
     Ok(())
 }
 

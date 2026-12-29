@@ -21,6 +21,13 @@ use std::collections::HashMap;
 // Sequencing Types
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastqStats {
+    pub reads: i64,
+    pub bases: i64,
+    pub pairs: i64,
+}
+
 /// Represents the type of sequencing technology detected from the BAM file.
 ///
 /// This is determined by examining the first few reads:

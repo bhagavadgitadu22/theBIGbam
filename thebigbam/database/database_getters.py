@@ -675,7 +675,7 @@ def list_mags_cli(db_path):
 
 SAMPLE_INTERNAL_COLUMNS = {
     'Sample_id', 'Sample_name', 'Sequencing_type',
-    'Number_of_reads', 'Number_of_mapped_reads',
+    'Number_of_reads', 'Number_of_mapped_reads', 'Number_of_bases', 'Number_of_pairs',
 }
 
 CONTIG_INTERNAL_COLUMNS = {

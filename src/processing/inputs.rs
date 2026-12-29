@@ -89,34 +89,27 @@ pub(super) fn check_missing_md_tags(bam: &mut IndexedReader) -> bool {
     checked > 0 && missing_md == checked
 }
 
-/// Detect whether a sample BAM was mapped circularly (SAM-spec circular BAM).
-///
-/// Detection strategy:
-/// 1. Check BAM `@CO` header for `theBIGbam:circular=true/false` (written by mapping-per-sample)
-/// 2. If no tag found, assume linear
-pub(super) fn detect_sample_circularity(bam: &IndexedReader, _sample_name: &str) -> Result<bool> {
-    let header = bam.header();
-
-    // 1. Check @CO header for theBIGbam:circular=true/false
-    let header_text = String::from_utf8_lossy(header.as_bytes());
-    for line in header_text.lines() {
-        if let Some(rest) = line.strip_prefix("@CO\t") {
-            if let Some(val) = rest.strip_prefix("theBIGbam:circular=") {
-                match val.trim() {
-                    "true" => {
-                        return Ok(true);
-                    }
-                    "false" => {
-                        return Ok(false);
-                    }
-                    _ => {} // unrecognized value, fall through to length check
-                }
-            }
+fn mapping_metadata(header: &[u8]) -> Result<(bool, Option<crate::types::FastqStats>)> {
+    let mut circular = None;
+    let mut stats = None;
+    for line in String::from_utf8_lossy(header).lines() {
+        if let Some(value) = line.strip_prefix("@CO\ttheBIGbam:circular=") {
+            circular = circular.or_else(|| value.trim().parse().ok());
+        }
+        if let Some(value) = line.strip_prefix("@CO\ttheBIGbam:fastq=") {
+            anyhow::ensure!(stats.is_none(), "Multiple FASTQ totals in BAM header");
+            let mut fields = value.split(',');
+            let mut count = || -> Result<i64> {
+                let n = fields.next().context("Missing FASTQ count")?.parse::<i64>()?;
+                anyhow::ensure!(n >= 0, "Negative FASTQ count");
+                Ok(n)
+            };
+            let (reads, bases, pairs) = (count()?, count()?, count()?);
+            anyhow::ensure!(fields.next().is_none() && pairs <= reads / 2, "Invalid FASTQ totals");
+            stats = Some(crate::types::FastqStats { reads, bases, pairs });
         }
     }
-
-    // 2. No header tag found — assume linear
-    Ok(false)
+    Ok((circular.unwrap_or(false), stats))
 }
 
 /// Strict upfront validation of all inputs.
@@ -158,9 +151,9 @@ pub(super) fn validate_inputs(bam_files: &[PathBuf], modules: &[String]) -> Resu
     Ok(())
 }
 
-/// Detect circularity for all samples upfront. Returns a map of BAM path → is_circular.
-pub(super) fn detect_all_sample_circularities(
+pub(super) fn read_mapping_headers(
     bam_files: &[PathBuf],
+    writer: &mut DbWriter,
 ) -> Result<HashMap<PathBuf, bool>> {
     eprintln!();
     eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -177,7 +170,11 @@ pub(super) fn detect_all_sample_circularities(
             )
         })?;
 
-        let is_circular = detect_sample_circularity(&bam, &sample_name)?;
+        let (is_circular, stats) = mapping_metadata(bam.header().as_bytes())
+            .with_context(|| format!("Invalid mapping metadata in {}", bam_path.display()))?;
+        if let Some(stats) = stats {
+            writer.fastq_stats.insert(sample_name, stats);
+        }
         result.insert(bam_path.clone(), is_circular);
     }
     Ok(result)
