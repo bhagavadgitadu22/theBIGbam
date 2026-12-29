@@ -482,7 +482,13 @@ Export any metric as a TSV matrix (with contigs as rows and samples as columns):
 thebigbam export -d tests/HK97/HK97.db --metric Coverage_mean -o tests/HK97/coverage.tsv
 ```
 
-Run `thebigbam export -h` to see the full list of available metrics.
+Rarefaction can be performed prior to export to enable meaningful comparisons between samples with different sequencing depths. A fixed number of reads, bases, or read pairs is subsampled from each sample, and the resulting values for the selected metric are exported in the final matrix. The `--replicates` option allows this operation to be repeated multiple times, with the arithmetic mean of the resulting metric values exported for each contig/MAG in each sample. 
+
+Rarefaction requires the sample metadata to reflect the total number of reads, bases, or read pairs per sample rather than only its mapped fraction. Incorrect values may occur when theBIGbam databases are generated from BAM files produced without `thebigbam mapping-per-sample` and from which unmapped reads have been discarded. In such cases, these values must be updated in the `Sample` table using the `thebigbam add-sample-metadata` utility (see [How to manipulate theBIGbam databases after their creation?](docs/DATABASE.md)).
+
+Unlike conventional count-based rarefaction methods, rarefaction with theBIGbam not only estimates the abundance of each contig/MAG after subsampling but also reassesses its presence in each sample using the minimum coverage depth and aligned fraction thresholds stored in the database or specified by the user. The aligned fraction after rarefaction cannot be calculated exactly, as individual read alignment information is no longer stored in the database. Instead, the coverage depth distribution across covered positions is approximated using a zero-truncated Poisson distribution, allowing the post-rarefaction aligned fraction to be estimated for each contig/MAG in each sample. Contigs/MAGs that fail to meet either threshold (minimum coverage depth or aligned fraction) after rarefaction are considered absent and assigned a value of zero in the exported matrix.
+
+Run `thebigbam export -h` for further information, including the list of available export metrics.
 
 ## Inspecting data
 

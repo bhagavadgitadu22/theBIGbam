@@ -48,7 +48,7 @@ thebigbam add-contig-metadata -d my_database.db --csv metadata.csv
 thebigbam add-mag-metadata -d my_database.db --csv metadata.csv
 ```
 
-To add sample metadata, metadata.csv has a header like `Sample,Var1,Var2,...` with `Var1, Var2, etc.` the new metadata columns. The same for contig and MAG metadata with `Contig,Var1,Var2,...` or `MAG,Var1,Var2,...`.
+To add sample metadata, metadata.csv has a header like `Sample,Var1,Var2,...` with `Var1, Var2, etc.` the new metadata columns. The same for contig and MAG metadata with `Contig,Var1,Var2,...` or `MAG,Var1,Var2,...`. Existing metadata can also be updated with the same principles, for instance the column `Number of reads` in the Sample table. 
 
 New custom variables can also be added:
 
