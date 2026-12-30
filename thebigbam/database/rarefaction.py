@@ -9,7 +9,7 @@ UNITS = ("reads", "bases", "pairs")
 
 
 def add_rarefaction_args(parser):
-    group = parser.add_argument_group("Rarefaction", "Supported metrics: " + ", ".join(METRICS))
+    group = parser.add_argument_group("Rarefaction")
     targets = group.add_mutually_exclusive_group()
     targets.add_argument("--rarefy-reads", type=int, metavar="N", help="Sample N individual library reads without replacement.")
     targets.add_argument("--rarefy-bases", type=int, metavar="N", help="Approximate N bases using the library mean read length.")
