@@ -139,3 +139,54 @@ def test_genbank_gene_fallback(tmp_path):
     SeqIO.write(record, args.genbank, "genbank")
     assert run_add_contig_annotations(args) == 0
     assert SeqIO.read(args.output, "genbank").features[0].qualifiers["gene"] == ["new"]
+
+
+def test_scientific_notation_counts(args):
+    args.csv_file.write_text(
+        '"Sample","Number_of_reads","Number_of_bases","Number_of_pairs"\n'
+        '"a",2e+05,50200000,1e+05\n'
+        '"b",6e+06,9.06e+08,3e+06\n'
+    )
+    assert run_add_sample_metadata(args) == 0
+    with duckdb.connect(args.db) as conn:
+        assert conn.execute("SELECT Number_of_reads, Number_of_bases, Number_of_pairs "
+                            "FROM Sample ORDER BY Sample_id").fetchall() == [
+            (200000, 50200000, 100000), (6000000, 906000000, 3000000)
+        ]
+    args.csv_file.write_text("Sample,Number_of_reads,Number_of_bases\na,200000.0,9.007199254740993e15\n")
+    assert run_add_sample_metadata(args) == 0
+    with duckdb.connect(args.db) as conn:
+        assert conn.execute("SELECT Number_of_bases FROM Sample WHERE Sample_id=1").fetchone() == (9007199254740993,)
+
+
+@pytest.mark.parametrize("value", ["1.25e1", "NaN", "Infinity", "1e99999", "9223372036854775808", "bad"])
+def test_invalid_integer_reports_value_without_rounding(args, capsys, value):
+    args.csv_file.write_text(f"Sample,Number_of_reads\na,2e+05\nb,{value}\n")
+    assert run_add_sample_metadata(args) == 1
+    message = capsys.readouterr().out
+    assert "Invalid BIGINT for 'Number_of_reads' on Sample 'b'" in message
+    assert repr(value) in message
+    with duckdb.connect(args.db) as conn:
+        assert conn.execute("SELECT Number_of_reads FROM Sample ORDER BY Sample_id").fetchall() == [(10,), (12,)]
+
+
+@pytest.mark.parametrize("table,run", [
+    ("Sample", run_add_sample_metadata),
+    ("Contig", run_add_contig_metadata),
+    ("MAG", run_add_mag_metadata),
+])
+def test_new_columns_infer_exact_scientific_integers(args, table, run):
+    args.csv_file.write_text(
+        f"{table},small_count,large_count,ratio,label\n"
+        "a,2e+05,9.007199254740993e15,1.25e+01,T5_23_S3\n"
+        "b,200000.0,6.01e+09,2.5e-03,2e+05\n"
+    )
+    assert run(args) == 0
+    with duckdb.connect(args.db) as conn:
+        fields = "small_count, large_count, ratio, label"
+        result = conn.execute(f"SELECT {fields} FROM {table} ORDER BY {table}_id")
+        assert [str(col[1]) for col in result.description] == ["INTEGER", "BIGINT", "DOUBLE", "VARCHAR"]
+        assert result.fetchall() == [
+            (200000, 9007199254740993, 12.5, "T5_23_S3"),
+            (200000, 6010000000, 0.0025, "2e+05"),
+        ]

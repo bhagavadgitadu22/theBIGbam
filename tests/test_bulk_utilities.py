@@ -199,3 +199,22 @@ def test_inspect_batch_order_and_chunk_filter(monkeypatch):
         ids = {str(i): i for i in reversed(range(34))}
         inspect_blob._inspect_samples(conn, 1, "a", list(ids), ids, "primary_reads", 9, 11, 20, None, "", 0)
     assert rows == [(name, [1], [name.encode()]) for name in ids]
+
+
+def test_variable_exact_scientific_positions(db, tmp_path, capsys):
+    csv = tmp_path / "coordinates.csv"
+    args = SimpleNamespace(db=db, variable_name="signal", type="bars", color="red", title="test",
+                           csv_file=csv, force=True)
+    header = "Contig,Sample,First_position,Last_position,Value\n"
+    csv.write_text(header + "a,001,1.0,2e+01,1.25e1\nb,001,210e-1,1e2,2.5e-3\n")
+    assert run_add_variable(args) == 0
+    before = snapshot(db)
+    assert before["Feature_signal"] == [(1, 1, 1, 20, 12.5), (2, 1, 21, 100, pytest.approx(0.0025))]
+    for bad in ("1e-1", "1e-999", "1.00000000000000000000001", "NaN", "Infinity", "1e9999"):
+        csv.write_text(header + f"a,001,{bad},20,3\n")
+        assert run_add_variable(args) == 1
+        assert "First_position" in capsys.readouterr().out
+    csv.write_text(header + "a,,1,1.25e1,3\n")
+    assert run_add_variable(args) == 1
+    assert "Last_position" in capsys.readouterr().out
+    assert snapshot(db) == before

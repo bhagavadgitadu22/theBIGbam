@@ -6,6 +6,7 @@ import duckdb
 
 from thebigbam.database.database_getters import update_database_metadata
 from thebigbam.database.diagnostics import stage
+from thebigbam.utils.metadata_helpers import convert_value
 
 
 def config_feature_subplot(subplot, module, plot_type, color, title, alpha=0.8, fill_alpha=0.4, size=1, help=""):
@@ -36,17 +37,25 @@ def add_add_variable_args(parser):
     parser.add_argument('--force', action='store_true', default=False, help='Replace an existing custom variable with the same name')
 
 
+def _exact_coordinate(value):
+    try:
+        return convert_value(value, "INTEGER")
+    except ValueError:
+        return None  # Report the invalid record with its CSV line number below.
+
+
 def _stage_intervals(conn, csv_file):
-    # Keep names as strings (including leading zeros). Reject decimal coordinates
-    # explicitly because DuckDB's integer cast would silently round them.
+    # Ordinary integers stay in DuckDB. For scientific and decimal notation
+    # use the metadata parser because DuckDB rounds fractional integer casts.
+    conn.create_function("exact_coordinate", _exact_coordinate, ["VARCHAR"], "INTEGER", null_handling="special")
     conn.execute("""
         CREATE TEMP TABLE intervals AS
         SELECT row_number() OVER () AS line_no, trim(Contig) AS cname,
             coalesce(trim(Sample), '') AS sname,
             CASE WHEN regexp_full_match(trim(First_position), '[+-]?[0-9]+')
-                 THEN try_cast(First_position AS INTEGER) END AS first_pos,
+                 THEN try_cast(First_position AS INTEGER) ELSE exact_coordinate(First_position) END AS first_pos,
             CASE WHEN regexp_full_match(trim(Last_position), '[+-]?[0-9]+')
-                 THEN try_cast(Last_position AS INTEGER) END AS last_pos,
+                 THEN try_cast(Last_position AS INTEGER) ELSE exact_coordinate(Last_position) END AS last_pos,
             try_cast(Value AS DOUBLE) AS score
         FROM read_csv(?, header=true, delim=',', all_varchar=true, parallel=false)
     """, [os.fspath(csv_file)])
@@ -66,7 +75,9 @@ def _stage_intervals(conn, csv_file):
     error = conn.execute("""
         SELECT line_no, problem FROM (
             SELECT line_no, CASE
-                WHEN first_pos IS NULL OR last_pos IS NULL OR score IS NULL THEN 'Invalid number'
+                WHEN first_pos IS NULL THEN 'Expected a whole INTEGER for First_position'
+                WHEN last_pos IS NULL THEN 'Expected a whole INTEGER for Last_position'
+                WHEN score IS NULL THEN 'Invalid number for Value'
                 WHEN Contig_id IS NULL THEN 'Unknown contig ' || coalesce(cname, '')
                 WHEN first_pos > last_pos THEN 'first_position > last_position'
                 WHEN first_pos < 0 OR last_pos > Contig_length THEN 'Position out of bounds for ' || cname

@@ -482,11 +482,24 @@ Export any metric as a TSV matrix (with contigs as rows and samples as columns):
 thebigbam export -d tests/HK97/HK97.db --metric Coverage_mean -o tests/HK97/coverage.tsv
 ```
 
-Rarefaction can be performed prior to export to enable meaningful comparisons between samples with different sequencing depths. A fixed number of reads, bases, or read pairs is subsampled from each sample, and the resulting values for the selected metric are exported in the final matrix. The `--replicates` option allows this operation to be repeated multiple times, with the arithmetic mean of the resulting metric values exported for each contig/MAG in each sample. 
+Rarefaction can be performed prior to export to enable meaningful comparisons between samples with different sequencing depths. A fixed number of reads, bases, or read pairs is subsampled from each sample, and the resulting values for the selected metric are exported in the final matrix. Samples containing fewer reads or bases are excluded. The `--replicates` option allows this operation to be repeated multiple times, with the arithmetic mean of the resulting metric values exported for each contig/MAG in each sample. 
 
-Rarefaction requires the sample metadata to reflect the total number of reads, bases, or read pairs per sample rather than only its mapped fraction. Incorrect values may occur when theBIGbam databases are generated from BAM files produced without `thebigbam mapping-per-sample` and from which unmapped reads have been discarded. In such cases, these values must be updated in the `Sample` table using the `thebigbam add-sample-metadata` utility (see [How to manipulate theBIGbam databases after their creation?](docs/DATABASE.md)).
+Rarefaction requires the sample metadata to reflect the total number of reads, bases, or read pairs per sample rather than only its mapped fraction. Incorrect values may occur when theBIGbam databases are generated from BAM files produced without `thebigbam mapping-per-sample` and from which unmapped reads have been discarded. In such cases, these values must be updated in the `Sample` table using the `thebigbam add-sample-metadata` utility (columns `Number_of_reads`, `Number_of_bases` and `Number_of_pairs`, see [How to manipulate theBIGbam databases after their creation?](docs/DATABASE.md)).
 
-Unlike conventional count-based rarefaction methods, rarefaction with theBIGbam not only estimates the abundance of each contig/MAG after subsampling but also reassesses its presence in each sample using the minimum coverage depth and aligned fraction thresholds stored in the database or specified by the user. The aligned fraction after rarefaction cannot be calculated exactly, as individual read alignment information is no longer stored in the database. Instead, the coverage depth distribution across covered positions is approximated using a zero-truncated Poisson distribution, allowing the post-rarefaction aligned fraction to be estimated for each contig/MAG in each sample. Contigs/MAGs that fail to meet either threshold (minimum coverage depth or aligned fraction) after rarefaction are considered absent and assigned a value of zero in the exported matrix.
+Conventional count-based rarefaction methods, commonly used in microbial community analyses of amplicon sequencing data, rely exclusively on feature abundance tables. In shotgun metagenomics, however, the genomic distribution of mapped reads is also important for establishing the presence of a contig or MAG. For this reason, theBIGbam reassesses the presence of each contig/MAG following subsampling by applying minimum coverage depth and aligned fraction thresholds. Contigs/MAGs that fail to meet either threshold (minimum coverage depth or aligned fraction) after rarefaction are considered absent and assigned a value of zero in the exported matrix. Nonetheless, theBIGbam estimates coverage depth and aligned fraction after rarefaction from the summary statistics stored in the database. Users requiring exact values must instead subsample their original sequencing reads or BAM files and rerun thebigbam calculate for each rarefaction replicate.
+
+Rarefaction command example:
+
+```bash
+thebigbam export -d my_database.db \
+    --metric Coverage_mean \
+    --rarefy-reads 10000000 \
+    --replicates 100 \
+    --min_aligned_fraction 50 \
+    --min_coverage_depth 10 \
+    --seed 42 \
+    -o rarefied_coverage.tsv
+```
 
 Run `thebigbam export -h` for further information, including the list of available export metrics.
 

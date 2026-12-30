@@ -1,12 +1,14 @@
 """Shared CSV import for Sample, Contig and MAG metadata."""
 
 import csv
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import duckdb
 
 from thebigbam.database.database_getters import is_mag_mode, update_database_metadata
 
+_INTEGER_BITS = {"TINYINT": 8, "SMALLINT": 16, "INTEGER": 32, "BIGINT": 64, "HUGEINT": 128}
 _SAMPLE_COUNTS = {"number_of_reads", "number_of_mapped_reads", "number_of_bases", "number_of_pairs"}
 
 
@@ -22,31 +24,51 @@ def _quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def _whole_number(value):
+    try:
+        return int(value)
+    except ValueError:
+        # Do not pass through a binary float, which loses integers above 2**53.
+        try:
+            number = Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError("Expected a whole number") from exc
+        if not number.is_finite() or number != number.to_integral_value():
+            raise ValueError("Expected a finite whole number")
+        return number
+
+
 def infer_column_type(values):
-    values = [v for v in values if v and v.strip()]
-    if not values:
-        return "TEXT"
-    try:
-        large = False
-        for value in values:
-            number = int(value)
-            large |= not -(2**31) <= number < 2**31
-        return "BIGINT" if large else "INTEGER"
-    except ValueError:
-        pass
-    try:
-        for value in values:
-            float(value)
-        return "DOUBLE"
-    except ValueError:
-        return "TEXT"
+    inferred = None
+    for value in values:
+        if not value or not value.strip():
+            continue
+        try:
+            number = _whole_number(value)
+        except ValueError:
+            try:
+                float(value)
+            except ValueError:
+                return "TEXT"
+            inferred = "DOUBLE"
+        else:
+            if inferred != "DOUBLE":
+                if not -(2**31) <= number < 2**31:
+                    inferred = "BIGINT"
+                elif inferred is None:
+                    inferred = "INTEGER"
+    return inferred or "TEXT"
 
 
 def convert_value(value, col_type):
     if value is None or not value.strip():
         return None
-    if col_type in ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"):
-        return int(value)
+    if col_type in _INTEGER_BITS:
+        limit = 1 << (_INTEGER_BITS[col_type] - 1)
+        number = _whole_number(value)
+        if not -limit <= number < limit:
+            raise ValueError(f"Outside the {col_type} range")
+        return int(number)
     if col_type in ("DOUBLE", "FLOAT", "REAL"):
         return float(value)
     return value
@@ -126,7 +148,7 @@ def _apply_metadata(conn, table, columns, rows, force):
             try:
                 value = convert_value(rows[name][col], typ)
             except ValueError as exc:
-                raise ValueError(f"Invalid {typ} for '{col}' on {table} '{name}'") from exc
+                raise ValueError(f"Invalid {typ} for '{col}' on {table} '{name}': {rows[name][col]!r} ({exc})") from exc
             values[col].append(value)
             if check_counts and col.casefold() in _SAMPLE_COUNTS and value is not None:
                 counts[col.casefold()] = value
